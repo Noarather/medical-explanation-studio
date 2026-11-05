@@ -499,6 +499,7 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(queued["evidence"], evidence)
 
     def test_pending_textbook_output_below_new_threshold_leaves_review_queue(self):
+        self.database.set_setting("review.auto_enabled", "0")  # Explicit legacy/manual workflow.
         questions = [
             {**SAMPLE, "id": "pending_textbook"},
             {**SAMPLE, "id": "approved_textbook"},
@@ -537,6 +538,7 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(classify_match_confidence([0.59, 0.58], 0.6), "low")
 
     def test_quick_review_only_approves_strict_textbook_candidates(self):
+        self.database.set_setting("review.auto_enabled", "0")  # Optional manual quick review.
         questions = []
         for suffix in ("good", "low", "warning"):
             questions.append({**SAMPLE, "id": f"quick_{suffix}"})
@@ -698,9 +700,10 @@ class RepositoryTests(unittest.TestCase):
         self.assertEqual(self.database.infer_library_page_offset(library_id), 39)
         self.assertEqual(self.database.get_library(library_id)["page_offset"], 39)
         migrated = self.database.get_imported_question(question["id"])
-        self.assertEqual(migrated["evidence"][0]["source_page"], 508)
-        self.assertEqual(migrated["evidence"][0]["pdf_page"], 547)
-        self.assertIn("课本第508页", migrated["explanation"])
+        # No physical locator: retain historical citation rather than guessing.
+        self.assertEqual(migrated["evidence"][0]["source_page"], 547)
+        self.assertNotIn("pdf_page", migrated["evidence"][0])
+        self.assertIn("课本第547页", migrated["explanation"])
 
     def test_delete_questions_updates_set_count(self):
         first = dict(SAMPLE)

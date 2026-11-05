@@ -8,7 +8,7 @@ import { useLibrariesStore } from "../libraries"
 
 const ROW = {
   id: 3, name: "外科学（第10版）", subject: "外科学", version: "第10版",
-  root_path: "C:/fixtures/textbooks/book.pdf", page_offset: 39, file_count: 1, page_count: 834,
+  root_path: "C:/textbooks/book.pdf", page_offset: 39, file_count: 1, page_count: 834,
   ocr_page_count: 13, file_status: "ready", file_error: null, file_name: "book.pdf",
   index_fingerprint: "abc", index_state: "compatible",
 }
@@ -60,7 +60,7 @@ describe("libraries store", () => {
       .mockResolvedValueOnce({ libraries: [], current_fingerprint: "abc" })
     const store = useLibrariesStore()
     await store.submitDialog(ROW, {
-      name: "外科学（第11版）", subject: "外科学", root_path: "C:/fixtures/textbooks/book.pdf",
+      name: "外科学（第11版）", subject: "外科学", root_path: "C:/textbooks/book.pdf",
       version: "第11版", pdf_anchor: 41, textbook_anchor: 1,
     })
     expect(invokeMock).toHaveBeenNthCalledWith(1, "library", "update",

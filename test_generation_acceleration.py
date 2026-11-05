@@ -291,7 +291,7 @@ class GenerationAccelerationTests(unittest.TestCase):
         medium = {"prompt_text": "患者服药后出现皮疹，应如何处理？", "raw": {"type": "A2", "difficulty": "medium", "answer": "B"}}
         hard = {"prompt_text": "计算半衰期与清除率", "raw": {"type": "A3", "difficulty": "hard", "answer": "C"}}
         settings = {"smart_routing": True, "hard_use_pro": True, "hard_model": "deepseek-v4-pro"}
-        self.assertEqual((route_generation(simple, {"top_score": .1}, settings).model, route_generation(simple, {"top_score": .95}, settings).thinking), ("deepseek-v4-flash", False))
+        self.assertEqual((route_generation(simple, {"top_score": .1}, settings).model, route_generation(simple, {"top_score": .95}, settings).thinking), ("deepseek-flash", False))
         self.assertTrue(route_generation(medium, {}, settings).thinking)
         self.assertEqual(route_generation(hard, {}, settings).model, "deepseek-v4-pro")
 
@@ -312,7 +312,7 @@ class GenerationAccelerationTests(unittest.TestCase):
         )
         self.assertFalse(outcome.error)
         self.assertTrue(outcome.model_fallback)
-        self.assertEqual(llm.routes, [("deepseek-v4-pro", True), ("deepseek-v4-flash", True)])
+        self.assertEqual(llm.routes, [("deepseek-v4-pro", True), ("deepseek-flash", True)])
 
     def test_below_threshold_result_never_calls_textbook_generation(self):
         class CountingLLM:

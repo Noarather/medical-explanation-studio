@@ -8,7 +8,7 @@ import json
 from db_manager import DatabaseManager
 from embedding_client import EmbeddingClient
 from llm_client import LLMClient
-from ocr_client import QwenOCRClient
+from ocr_client import make_ocr_client
 from runtime_config import runtime_config
 from memory_guard import MemoryLimitExceeded
 from services import (
@@ -41,12 +41,15 @@ def run_job(job_id: str) -> int:
         database.add_job_event(job_id, "任务开始")
         try:
             completion_message = "已完成"
-            if job["job_type"] == "scan":
+            if job["job_type"] == "calibrate":
+                from page_calibration import calibrate_libraries
+                result = calibrate_libraries(database, config, job["payload"]["library_ids"], control)
+                completion_message = f"校准 {result['total']} 本，异常 {result['failed']} 本，{result['tokens']} tokens"
+                database.add_job_event(job_id, json.dumps(result, ensure_ascii=False))
+            elif job["job_type"] == "scan":
                 embedding = _embedding(config)
                 dash = config["dashscope"]
-                ocr = QwenOCRClient(
-                    dash["api_key"], dash.get("ocr_model", "qwen3.5-ocr"), dash.get("base_url", ""),
-                )
+                ocr = make_ocr_client(config)
                 result = TextbookService(database, config, embedding, ocr).scan_library(
                     int(job["payload"]["library_id"]), bool(job["payload"].get("force_ocr")), control,
                 )

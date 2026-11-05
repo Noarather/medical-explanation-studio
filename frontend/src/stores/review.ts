@@ -18,8 +18,8 @@ export const useReviewStore = defineStore("review", {
   state: () => ({
     sets: [] as { id: string; name: string; question_count: number }[],
     setId: "",
-    reviewStatus: "pending",
-    pipelineStatus: "generated",
+    reviewStatus: "",
+    pipelineStatus: "exceptions",
     search: "",
     rows: [] as ReviewListRow[],
     total: 0,
@@ -33,10 +33,12 @@ export const useReviewStore = defineStore("review", {
     subject: "",
     dirty: false,
     saving: false,
+    approvingAll: false,
     skipRejectConfirm: false,
     selectedEvidenceIndex: 0,
     selected: [] as number[],
-    automatic: {enabled: true, approved: 0, pending: 0},
+    automatic: {enabled: true, checked: 0, approved: 0, approved_total: 0, pending: 0, waiting: 0, reasons: {} as Record<string, number>},
+    automaticBusy: false,
   }),
   getters: {
     pageCount(): number { return Math.max(1, Math.ceil(this.total / this.pageSize)) },
@@ -55,9 +57,13 @@ export const useReviewStore = defineStore("review", {
       await this.load()
     },
     async runAutomatic(enabled?: boolean) {
-      this.automatic = await invoke("review", "auto_review", {
-        set_id: this.setId, ...(enabled === undefined ? {} : {enabled}),
-      })
+      if (this.automaticBusy) return
+      this.automaticBusy = true
+      try {
+        this.automatic = await invoke("review", "auto_review", {
+          set_id: this.setId, ...(enabled === undefined ? {} : {enabled}),
+        })
+      } finally { this.automaticBusy = false }
     },
     async load(preferredId: number | null = null) {
       this.listLoading = true
@@ -155,6 +161,7 @@ export const useReviewStore = defineStore("review", {
         question_pk: finishedId, action, explanation: this.currentExplanation(),
       })
       await this.advanceAfterAction(finishedId)
+      await this.runAutomatic()
     },
     async advanceAfterAction(finishedId: number) {
       const index = this.rows.findIndex((row) => row.id === finishedId)
@@ -166,6 +173,19 @@ export const useReviewStore = defineStore("review", {
       } else if (this.rows.length) {
         await this.open(this.rows[0].id)
       }
+    },
+    async approveAll() {
+      if (!this.setId || this.approvingAll) return { approved: 0, skipped: 0 }
+      this.approvingAll = true
+      try {
+        const result = await invoke<{ approved: number; skipped: number }>("review", "approve_all", { set_id: this.setId })
+        this.page = 0
+        this.clearSelection()
+        this.clearCurrent()
+        await this.runAutomatic()
+        await this.load()
+        return result
+      } finally { this.approvingAll = false }
     },
     async regenerate() {
       if (this.currentId === null) return

@@ -75,6 +75,12 @@ class LibraryBridge(BridgeBase):
         current = index_fingerprint(profile)
         with DatabaseManager(self._database_path) as database:
             libraries = database.list_libraries()
+            from workflow_state import ensure_schema
+            ensure_schema(database)
+            builds = {r["file_id"]: dict(r) for r in database.conn.execute("SELECT * FROM index_builds WHERE status!='completed'")}
+            for row in libraries:
+                source = database.get_file_by_path(row["root_path"])
+                row["pending_build"] = builds.get(source["id"]) if source else None
         for row in libraries:
             row["index_state"] = _index_state(row, current)
             if row["index_state"] == "stale" and retrieval_compatible(row, profile):
@@ -92,10 +98,7 @@ class LibraryBridge(BridgeBase):
             raise ValueError("bad_payload: 每批请选择 1～100 个 PDF")
         def inspect(progress):
             config = runtime_config(database_override=self._database_path)
-            from ocr_client import QwenOCRClient
-            dash = config["dashscope"]
-            ocr = QwenOCRClient(dash["api_key"], dash["ocr_model"], dash.get("base_url", "")) if dash.get("api_key") else None
-            inspector, items, seen = TextbookInspector(ocr_client=ocr), [], set()
+            inspector, items, seen = TextbookInspector(), [], set()
             for index, path in enumerate(paths):
                 progress(f"识别教材 {index+1}/{len(paths)}", index, len(paths))
                 source = Path(path).resolve()
@@ -106,8 +109,13 @@ class LibraryBridge(BridgeBase):
                     if key in seen:
                         raise ValueError("同一文件重复选择，本条不会导入")
                     seen.add(key)
-                    row = inspector.inspect(source, lambda stage, current, total:
-                        progress(f"第 {index+1}/{len(paths)} 本 · {stage}", current, total))
+                    from ocr_client import make_ocr_client
+                    inspector._ocr = make_ocr_client(config)
+                    try:
+                        row = inspector.inspect(source, lambda stage, current, total:
+                            progress(f"第 {index+1}/{len(paths)} 本 · {stage}", current, total), cloud='metadata')
+                    finally:
+                        inspector._ocr.close()
                 except BatchCancelled:
                     raise
                 except Exception as exc:
@@ -193,6 +201,8 @@ class LibraryBridge(BridgeBase):
                         (row["name"], row["subject"], row["version"], row["root_path"], row["page_offset"])).lastrowid
                     if row["mode"] == "auto":
                         database.apply_library_calibration(new_id, row["calibration"], commit=False)
+                        from page_calibration import enqueue
+                        enqueue(database, new_id)
                     existing[key] = row
                     results.append({"index": row["index"], "status": "imported", "library_id": new_id})
             return {"results": sorted(results, key=lambda r: r["index"]), "imported": sum(r["status"] == "imported" for r in results)}
@@ -210,6 +220,9 @@ class LibraryBridge(BridgeBase):
                 library_id = database.add_library(
                     name.strip(), subject.strip(), root_path.strip(),
                     (version or "").strip(), int(page_offset or 0))
+                from page_calibration import enqueue
+                enqueue(database, library_id)
+                database.conn.commit()
             except ValueError as exc:
                 raise ValueError(f"bad_payload: {exc}") from exc
         return {"library_id": library_id}
@@ -241,6 +254,13 @@ class LibraryBridge(BridgeBase):
                 raise ValueError("not_found: 教材不存在")
             offset = database.infer_library_page_offset(int(library_id), force=True)
         return {"offset": offset}
+
+    def api_calibrate(self, library_id: int) -> dict:
+        from page_calibration import enqueue
+        with DatabaseManager(self._database_path) as database, database.conn:
+            if not database.get_library(library_id):
+                raise ValueError("教材不存在")
+            return {"job_id": enqueue(database, library_id)}
 
     def api_cloud_notice(self) -> dict:
         with DatabaseManager(self._database_path) as database:

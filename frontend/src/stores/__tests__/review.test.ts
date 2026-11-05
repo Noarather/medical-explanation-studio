@@ -25,6 +25,32 @@ describe("review store", () => {
     invokeMock.mockReset()
   })
 
+  it("全部通过只绑定题目集并刷新统计，不限制分页筛选或勾选", async () => {
+    const store = useReviewStore()
+    store.setId = "s1"
+    store.page = 4
+    store.search = "筛选"
+    store.selected = [7]
+    invokeMock.mockResolvedValueOnce({ approved: 233, skipped: 2 })
+      .mockResolvedValueOnce({ enabled: true, pending: 2 })
+      .mockResolvedValueOnce({ rows: [], total: 0 })
+    expect(await store.approveAll()).toEqual({ approved: 233, skipped: 2 })
+    expect(invokeMock).toHaveBeenNthCalledWith(1, "review", "approve_all", { set_id: "s1" })
+    expect(store.automatic.pending).toBe(2)
+    expect(store.page).toBe(0)
+    expect(store.selected).toEqual([])
+    expect(store.approvingAll).toBe(false)
+  })
+
+  it("全部通过要求选择题目集并阻止重复提交", async () => {
+    const store = useReviewStore()
+    await store.approveAll()
+    store.setId = "s1"
+    store.approvingAll = true
+    await store.approveAll()
+    expect(invokeMock).not.toHaveBeenCalled()
+  })
+
   it("open 载入详情并初始化编辑状态", async () => {
     invokeMock.mockResolvedValueOnce(DETAIL)
     const store = useReviewStore()

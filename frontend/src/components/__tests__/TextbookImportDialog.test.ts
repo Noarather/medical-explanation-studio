@@ -59,7 +59,7 @@ it("已有教材只校准页码，无法识别时禁止覆盖原结果",async()=
   expect((w.find('[aria-label="教材1名称"]').element as HTMLInputElement).value).toBe("已保存名称")
   expect(w.find('[aria-label="教材1名称"]').attributes("disabled")).toBeDefined()
   expect(button(w,"确认应用校准").attributes("disabled")).toBeDefined()
-  expect(w.text()).toContain("受影响的历史题目会回到待审核")
+  expect(w.text()).toContain("历史题目审核状态不变")
   w.unmount()
 })
 

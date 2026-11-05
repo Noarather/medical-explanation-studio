@@ -27,6 +27,31 @@ describe("模型设置与连通性测试", () => {
       ? { settings: { ...saved }, credentials: { deepseek: true, claude: false } }
       : { started: true, saved: true }))
   })
+  it("配置方案保存模型和地址但不包含密钥", async () => {
+    const wrapper=await setup()
+    await wrapper.get('[aria-label="模型 API Key"]').setValue('private-draft-key')
+    await wrapper.get('[aria-label="方案名称"]').setValue('日常服务')
+    await wrapper.findAll('button').find(b=>b.text()==='保存为方案')!.trigger('click')
+    await wrapper.findAll('button').find(b=>b.text()==='保存')!.trigger('click')
+    await flushPromises()
+    const payload=invokeMock.mock.calls.find(call=>call[1]==='save')![2]
+    expect(payload.settings.model_presets_json).toContain('日常服务')
+    expect(payload.settings.model_presets_json).not.toContain('private-draft-key')
+    expect(payload.credentials.deepseek).toBe('private-draft-key')
+    wrapper.unmount()
+  })
+  it("读取模型列表保持手动输入能力且不保存", async () => {
+    const wrapper=await setup()
+    await wrapper.findAll('button').find(b=>b.text().startsWith('读取服务提供'))!.trigger('click')
+    const payload=invokeMock.mock.calls.find(call=>call[1]==='models')![2]
+    listener.callback({provider:'deepseek',request_id:payload.request_id,kind:'models',ok:true,models:['Custom-Model'],message:'已读取'})
+    await flushPromises()
+    expect(wrapper.find('datalist').text()).toBe('')
+    expect(wrapper.find('datalist option').attributes('value')).toBe('Custom-Model')
+    await wrapper.get('[aria-label="模型名称"]').setValue('Manual-ID')
+    expect(invokeMock.mock.calls.some(call=>call[1]==='save')).toBe(false)
+    wrapper.unmount()
+  })
   it("用未保存的服务、URL、模型和密钥测试，测试不触发保存", async () => {
     const wrapper = await setup()
     await wrapper.get('[aria-label="模型服务"]').setValue("claude")

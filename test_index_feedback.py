@@ -65,7 +65,7 @@ def test_index_completion_exposes_degradation_without_discarding_chunks(tmp_path
 
 
 def test_native_loader_failure_has_readable_summary():
-    error = "docling: Conversion failed; docling-parse could not load document abc: Failed to load document with key key=C:/fixtures/synthetic.pdf"
+    error = "docling: Conversion failed; docling-parse could not load document abc: Failed to load document with key key=C:/textbooks/测试.pdf"
     summary = index_error_summary(error)
     assert "不等于没有索引" in summary
     assert "技术详情" in summary

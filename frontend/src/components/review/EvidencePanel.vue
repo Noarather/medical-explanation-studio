@@ -40,6 +40,18 @@ function pageLabel(item: Record<string, any>): string {
       </div>
     </div>
     <div class="min-h-0 flex-1">
+      <details v-if="store.raw.extensions?.visualEvidence?.length" class="border-b border-border p-3 text-xs">
+        <summary>原页视觉补充（模型观察，非教材逐字引文）</summary>
+        <div v-for="(item, index) in store.raw.extensions.visualEvidence" :key="index" class="mt-2">
+          <p>{{ item.textbook }} · PDF {{ item.pdf_page }} 页 · {{ item.model }} · {{ item.cache }}</p>
+          <template v-if="item.ok">
+            <p v-for="line in item.visualSupplement?.observations" :key="line">{{ line }}</p>
+            <p v-for="line in item.visualSupplement?.transcription_differences" :key="line">转写差异：{{ line }}</p>
+            <p v-for="line in item.visualSupplement?.limitations" :key="line">限制：{{ line }}</p>
+          </template>
+          <p v-else>{{ item.warning }}</p>
+        </div>
+      </details>
       <PdfViewer
         v-if="store.selectedEvidence?.source_path"
         :src="store.selectedEvidence.source_path"

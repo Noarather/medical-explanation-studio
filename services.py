@@ -297,6 +297,11 @@ class TextbookService:
         absolute = str(path.resolve())
         stat = path.stat()
         existing = self.database.get_file_by_path(absolute)
+        from workflow_state import ensure_schema as ensure_workflow, save_page, build_status
+        ensure_workflow(self.database)
+        pending_build = self.database.conn.execute("SELECT * FROM index_builds WHERE file_id=? AND status!='completed'",
+            (existing["id"] if existing else -1,)).fetchone()
+        force_ocr = force_ocr or bool(pending_build and pending_build['force_ocr'])
         profile = build_index_profile(self.config)
         fingerprint = index_fingerprint(profile)
         is_complete = bool(
@@ -304,6 +309,7 @@ class TextbookService:
             and existing["status"] == "ready"
             and self.database.file_chunk_count(existing["id"]) > 0
             and retrieval_compatible(existing, profile)
+            and not pending_build
         )
         if (
             not force_ocr and is_complete
@@ -341,9 +347,11 @@ class TextbookService:
         if existing and self.database.file_chunk_count(int(existing["id"])):
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             self.database.backup_database(backup_dir() / f"before-index-v2-{existing['id']}-{stamp}.db")
-        file_id = self.database.upsert_file_metadata(
+        file_id = existing["id"] if existing else self.database.upsert_file_metadata(
             library_id, absolute, path.name, stat.st_size, stat.st_mtime_ns, digest,
         )
+        if existing and existing["sha256"] != digest:
+            self.database.mark_file_error(file_id, "源文件已变化，等待完整新版索引")
         source = {"absolute_path": absolute, "relative_path": path.name, "file_size": stat.st_size,
                   "modified_ns": stat.st_mtime_ns, "sha256": digest}
         resume_key = json.dumps(["stream-index-1", str(self.database.path.resolve()), file_id,
@@ -356,13 +364,18 @@ class TextbookService:
 
         try:
             with self.database.create_index_stage(resume_key) as stage:
-                saved_pages = stage.conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0]
+                build_status(self.database, file_id, stage.path, "running", [], force_ocr=force_ocr)
+                saved_pages = {row[0] for row in stage.conn.execute("SELECT page_number FROM pages WHERE extraction_method!='failed'")}
                 parsed = stage.conn.execute("SELECT value FROM state WHERE key='parsed'").fetchone()
-                if not parsed:
+                failed_before = stage.conn.execute("SELECT COUNT(*) FROM pages WHERE extraction_method='failed'").fetchone()[0]
+                if not parsed or failed_before:
+                    first_missing = 1
+                    while first_missing in saved_pages:
+                        first_missing += 1
                     batches = self.parser.iter_page_batches(
                         path, self.ocr_client, force_ocr,
                         (lambda current, total: control.progress(current, total, f"文本／云端 OCR 解析 {path.name}：{current}/{total} 页（已保存断点）")) if control else None,
-                        start_page=saved_pages + 1,
+                        start_page=first_missing, skip_pages=saved_pages, continue_errors=True,
                     )
                     try:
                         for pages in batches:
@@ -372,6 +385,11 @@ class TextbookService:
                             for item in chunks:
                                 item["search_text"] = " ".join(tokenize_for_fts(item["chunk_text"]))
                             stage.save_parsed_batch(pages, chunks)
+                            for page in pages:
+                                if page.get("ocr_trace") or page["extraction_method"] == "failed":
+                                    save_page(self.database, library_id, digest, page)
+                            pending = [r[0] for r in stage.conn.execute("SELECT page_number FROM pages WHERE extraction_method='failed'")]
+                            build_status(self.database, file_id, stage.path, 'running', pending)
                             del pages, chunks
                     finally:
                         batches.close()
@@ -380,8 +398,9 @@ class TextbookService:
                 # Parsing models are no longer needed during cloud embedding.
                 self.parser.release_resources()
                 chunk_count = stage.conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+                failed_pages = [row[0] for row in stage.conn.execute("SELECT page_number FROM pages WHERE extraction_method='failed' ORDER BY page_number")]
                 if not chunk_count:
-                    raise RuntimeError("PDF 没有提取到可索引正文；请检查文件是否损坏或 OCR 配置")
+                    raise RuntimeError(f"待补齐 {len(failed_pages)} 页；没有可索引正文" if failed_pages else "PDF 没有提取到可索引正文；请检查文件是否损坏或 OCR 配置")
                 batch_size = max(1, int(self.config["memory_guard"]["batch_process_size"]))
                 while batch := stage.pending_chunks(batch_size):
                     completed = stage.conn.execute("SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL").fetchone()[0]
@@ -398,13 +417,26 @@ class TextbookService:
                 ).fetchone()
                 if control:
                     control.checkpoint()
+                if failed_pages:
+                    build_status(self.database, file_id, stage.path, "incomplete", failed_pages,
+                                 f"待补齐 {len(failed_pages)} 页；新版索引尚未启用")
+                    raise RuntimeError(f"待补齐 {len(failed_pages)} 页；其余页已保存，新版索引尚未启用")
                 summary = self.database.publish_index_stage(
                     stage, file_id, library_id, source=source, profile=profile, fingerprint=fingerprint,
                     revalidate_source=current_source, expected_dimension=int(profile.get("dimension") or 0) or None,
                 )
+                build_status(self.database, file_id, stage.path, "completed", [])
             self.database.infer_library_page_offset(library_id)
         except Exception as exc:
-            self.database.mark_file_error(file_id, str(exc))
+            try:
+                still_same = sha256_file(path) == digest
+            except OSError:
+                still_same = False
+            if not (still_same and existing and existing["sha256"] == digest and existing["status"] in {"ready", "warning"}):
+                self.database.mark_file_error(file_id, str(exc))
+            state = self.database.conn.execute("SELECT * FROM index_builds WHERE file_id=?", (file_id,)).fetchone()
+            if state and state["status"] == "running":
+                build_status(self.database, file_id, state["stage_path"], "incomplete", json.loads(state['failed_pages_json']), str(exc))
             raise
         self.database.finish_library_scan(library_id)
         page_count = summary["page_count"]
@@ -504,6 +536,7 @@ class RetrievalService:
                 "source_page": textbook_page if textbook_page > 0 else None,
                 "pdf_page": int(item["pdf_page"]),
                 "extraction_method": item["extraction_method"],
+                "metadata": json.loads(item.get("metadata_json") or "{}"),
                 "score": float(similarities[index]),
             })
         candidate_evidence = []
@@ -519,6 +552,7 @@ class RetrievalService:
                 "source_page": textbook_page if textbook_page > 0 else None,
                 "pdf_page": int(item["pdf_page"]),
                 "extraction_method": item["extraction_method"],
+                "metadata": json.loads(item.get("metadata_json") or "{}"),
                 "score": float(similarities[index]),
                 "embedding_score": float(similarities[index]),
             })
@@ -830,8 +864,8 @@ class GenerationService:
         )
         route_settings = {
             **settings,
-            "model": self.config.get("llm", self.config.get("deepseek", {})).get("model", "deepseek-v4-flash"),
-            "flash_model": settings.get("flash_model") or self.config.get("llm", self.config.get("deepseek", {})).get("model", "deepseek-v4-flash"),
+            "model": self.config.get("llm", self.config.get("deepseek", {})).get("model", "deepseek-flash"),
+            "flash_model": settings.get("flash_model") or self.config.get("llm", self.config.get("deepseek", {})).get("model", "deepseek-flash"),
         }
         stats = {
             "processed": 0, "generated": 0, "unmatched": 0, "failed": 0, "completed": 0,
@@ -962,7 +996,6 @@ class GenerationService:
                             for item in package_blocks
                         )
                     )
-                    or package_meta.get("reviewWarnings")
                     or "待人工整理" in package_text
                     or "模型输出无法解析" in package_text
                     or (stripped_text.startswith("{") and '"explanationBlocks"' in stripped_text)
@@ -1810,7 +1843,8 @@ class ExportService:
         finally:
             Path(temp_name).unlink(missing_ok=True)
 
-    def export(self, set_id: str, output_dir: str | Path, split_by_subject: bool = False) -> dict[str, object]:
+    def export(self, set_id: str, output_dir: str | Path, split_by_subject: bool = False, *, progress=None) -> dict[str, object]:
+        progress = progress or (lambda *_: None)
         set_row = next((item for item in self.database.list_question_sets() if item["id"] == set_id), None)
         if not set_row:
             raise ValueError("题目集不存在")
@@ -1818,7 +1852,7 @@ class ExportService:
         if not rows:
             raise ValueError("该题目集还没有已批准题目")
         safe_name = re.sub(r"[<>:\"/\\|?*]+", "_", set_row["name"]).strip() or "题目集"
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
         json_path = Path(output_dir) / f"{safe_name}-{stamp}-v2.json"
         xlsx_path = Path(output_dir) / f"{safe_name}-{stamp}-v2.xlsx"
         map_path = Path(output_dir) / f"{safe_name}-{stamp}-解析映射.json"
@@ -1828,7 +1862,9 @@ class ExportService:
         if len(banks) > 1:
             raise ValueError("一个 v2 文件只能包含一个题库；当前题目集混有多个 bank")
         bank = next(iter(banks), "school")
-        for row in rows:
+        for row_index,row in enumerate(rows,1):
+            if row_index == 1 or row_index % 50 == 0 or row_index == len(rows):
+                progress('整理题目和引用',row_index,len(rows))
             raw = json.loads(row["raw_json"])
             evidence = json.loads(row["evidence_json"] or "[]")
             raw["bank"] = raw.get("bank") or bank
@@ -1857,10 +1893,14 @@ class ExportService:
                 } for item in catalog])
                 json_path = Path(output_dir) / f"{safe_name}-{safe_subject}-{stamp}-v2.json"
                 xlsx_path = Path(output_dir) / f"{safe_name}-{safe_subject}-{stamp}-v2.xlsx"
+                progress('写入 JSON：'+subject,0,len(subject_rows))
                 self._atomic_json(json_path, envelope)
                 xlsx_path.parent.mkdir(parents=True, exist_ok=True)
                 temp_xlsx = xlsx_path.with_suffix(".tmp.xlsx")
-                write_xlsx_v2(temp_xlsx, envelope); os.replace(temp_xlsx, xlsx_path)
+                try:
+                    write_xlsx_v2(temp_xlsx, envelope, normalized=True, progress=progress); os.replace(temp_xlsx, xlsx_path)
+                finally:
+                    temp_xlsx.unlink(missing_ok=True)
                 self.database.add_export_record(set_id, "json_v2", str(json_path), len(subject_rows))
                 self.database.add_export_record(set_id, "xlsx_v2", str(xlsx_path), len(subject_rows))
                 stamp_files.extend([str(json_path), str(xlsx_path)])
@@ -1872,10 +1912,15 @@ class ExportService:
             "subject":item["subject"], "label":item["label"], "aliases":item.get("aliases",[]),
             "status":item["status"], "usageCount":item["usage_count"], "mergedInto":item.get("merged_into","")
         } for item in catalog])
+        progress('写入 JSON',0,len(rows))
         self._atomic_json(json_path, envelope)
         xlsx_path.parent.mkdir(parents=True, exist_ok=True)
         temp_xlsx = xlsx_path.with_suffix(".tmp.xlsx")
-        write_xlsx_v2(temp_xlsx, envelope); os.replace(temp_xlsx, xlsx_path)
+        try:
+            write_xlsx_v2(temp_xlsx, envelope, normalized=True, progress=progress); os.replace(temp_xlsx, xlsx_path)
+        finally:
+            temp_xlsx.unlink(missing_ok=True)
+        progress('写入解析映射',len(rows),len(rows))
         self._atomic_json(map_path, mapping)
         self.database.add_export_record(set_id, "json_v2", str(json_path), len(rows))
         self.database.add_export_record(set_id, "xlsx_v2", str(xlsx_path), len(rows))

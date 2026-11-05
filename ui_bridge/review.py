@@ -81,6 +81,13 @@ class ReviewBridge(BridgeBase):
                 raise ValueError(f"bad_state: {exc}") from exc
         return {"reviewed": action}
 
+    def api_approve_all(self, set_id: str = '') -> dict:
+        with DatabaseManager(self._database_path) as database:
+            try:
+                return database.approve_all_pending(set_id)
+            except ValueError as exc:
+                raise ValueError(f'bad_state: {exc}') from exc
+
     def api_regenerate(self, question_pk: int, library_ids: list | None = None) -> dict:
         with DatabaseManager(self._database_path) as database:
             current = database.get_imported_question(int(question_pk))

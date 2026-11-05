@@ -16,7 +16,7 @@ from ui_bridge.protocol import BridgeBase
 # Keys mirror main.py resolved_config exactly; defaults mirror config.yaml.
 SETTINGS_DEFAULTS: dict[str, str] = {
     **MODEL_SETTINGS_DEFAULTS,
-    "deepseek_model": "deepseek-v4-flash",
+    "deepseek_model": "deepseek-flash",
     "deepseek_base_url": "https://api.deepseek.com/v1",
     "embedding_model": "text-embedding-v4",
     "ocr_model": "qwen3.5-ocr",
@@ -95,6 +95,16 @@ class SettingsBridge(BridgeBase):
         unknown = sorted(set(settings or {}) - set(SETTINGS_DEFAULTS))
         if unknown:
             raise ValueError(f"bad_settings: 未知设置键 {', '.join(unknown)}")
+        if 'model_presets_json' in (settings or {}):
+            try:
+                presets=json.loads(settings['model_presets_json'])
+                if not isinstance(presets,list) or len(presets)>30:raise ValueError()
+                for preset in presets:
+                    if not isinstance(preset,dict) or set(preset)!={'name','settings'} or not isinstance(preset['name'],str) or not preset['name'].strip() or len(preset['name'])>80:raise ValueError()
+                    if not isinstance(preset['settings'],dict) or set(preset['settings'])-set(SETTINGS_DEFAULTS) or 'model_presets_json' in preset['settings']:raise ValueError()
+                    if any(not isinstance(v,str) for v in preset['settings'].values()):raise ValueError()
+            except (ValueError,TypeError) as exc:
+                raise ValueError('bad_settings: 配置方案格式无效，最多保存 30 个方案且不包含密钥') from exc
 
     def api_test(self, provider: str, settings: dict | None = None, api_key: str = "", request_id: str = "") -> dict:
         provider = str(provider)
@@ -120,7 +130,8 @@ class SettingsBridge(BridgeBase):
                 from llm_client import LLMClient
                 section = select_model(settings, CredentialStore(), provider=provider, api_key=api_key, require_ready=True)
                 client = LLMClient(api_key, section["base_url"], section["model"], max_tokens=1024,
-                                   timeout_seconds=20, provider=provider, protocol=section["protocol"])
+                                   timeout_seconds=min(20,section['timeout_seconds']), provider=provider, protocol=section["protocol"],
+                                   **{k:section[k] for k in ('proxy_url','extra_body','thinking_mode','json_mode','output_limit')})
                 try:
                     content = client._complete("Reply with exactly OK.", thinking=False)
                 finally:
@@ -152,6 +163,34 @@ class SettingsBridge(BridgeBase):
             result["message"] = f"{hint}；{message}" if hint else message
         result["elapsed_ms"] = int((time.monotonic() - started) * 1000)
         self.api_test_result.emit(json.dumps(result, ensure_ascii=False))
+
+    def api_models(self, provider: str, settings: dict, api_key: str = '', request_id: str = '') -> dict:
+        if provider not in PROVIDERS:raise ValueError('bad_provider: 不支持的服务')
+        self._validate_keys(settings)
+        before=self.api_get()['settings']; draft={**before,**settings}; store=CredentialStore()
+        if store.configured(provider):require_key_for_new_endpoint(before,draft,provider,api_key)
+        key=api_key.strip() or store.get(provider)
+        section=select_model(draft,store,provider=provider,api_key=key)
+        if section['protocol']!='openai':raise ValueError('bad_protocol: 当前协议请手工填写模型 ID')
+        if not section['base_url'] or not key:raise ValueError('missing_config: 请填写地址和 API Key')
+        token=str(request_id or uuid.uuid4())
+        def fetch():
+            import httpx
+            result=dict(provider=provider,request_id=token,kind='models',ok=False)
+            try:
+                options={'proxy':section['proxy_url']} if section['proxy_url'] else {}
+                with httpx.Client(timeout=20,follow_redirects=False,**options) as client:
+                    response=client.get(section['base_url']+'/models',headers={'Authorization':'Bearer '+key})
+                    response.raise_for_status()
+                data=response.json().get('data',[])
+                models=sorted({r['id'] for r in data[:1000] if isinstance(r,dict) and isinstance(r.get('id'),str) and 0<len(r['id'])<=200 and not any(c in r['id'] for c in '\r\n')})
+                if not models:raise ValueError('服务未提供模型列表，可继续手工填写模型 ID')
+                result.update(ok=True,models=models,message=f'已读取 {len(models)} 个模型，可选择或手工输入')
+            except Exception as exc:
+                result['message']='读取模型列表失败，可继续手工输入：'+safe_error(exc,key)
+            self.api_test_result.emit(json.dumps(result,ensure_ascii=False))
+        threading.Thread(target=fetch,daemon=True).start()
+        return {'started':True,'request_id':token}
 
     def api_parser_health(self) -> dict:
         from parser_health import parser_health

@@ -12,6 +12,7 @@ from ui_bridge.protocol import BridgeBase
 
 # job_type -> (required keys, optional keys); mirrors worker.py run_job dispatch.
 JOB_PAYLOAD_SPECS: dict[str, tuple[set, set]] = {
+    "calibrate": ({"library_ids"}, set()),
     "scan": ({"library_id"}, {"force_ocr"}),
     "generate": ({"set_id"}, {"question_ids", "library_ids", "reuse_saved_evidence", "content_types"}),
     "general": ({"question_pk"}, set()),
@@ -94,6 +95,10 @@ class JobsBridge(BridgeBase):
         missing = sorted(key for key in required if key not in (payload or {}))
         if missing:
             raise ValueError(f"bad_payload: 缺少必填字段 {', '.join(missing)}")
+        if job_type == 'calibrate' and (not isinstance(payload['library_ids'], list)
+                or not payload['library_ids'] or len(payload['library_ids']) > 100
+                or any(type(v) is not int or v <= 0 for v in payload['library_ids'])):
+            raise ValueError('bad_payload: 校准任务需要有效教材 ID 列表')
         with DatabaseManager(self._database_path) as database:
             job_id = database.create_job(str(job_type), str(title), dict(payload))
         self._runner.tick()

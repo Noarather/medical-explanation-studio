@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Callable, Iterator, Optional
 import fitz
 from memory_guard import MemoryGuard, MemoryLimitExceeded, MemoryState
+from ocr_client import OCRUnavailable
 
 PARSER_VERSION = "cloud-text-v1"
 CHUNKER_VERSION = "structured-page-v1"
@@ -80,7 +81,7 @@ class PDFParser:
                 if value == "[空白页]":
                     value = ""
                 method = "qwen_ocr" if value else "blank"
-            except (MemoryError, MemoryLimitExceeded):
+            except (MemoryError, MemoryLimitExceeded, OCRUnavailable):
                 raise
             except Exception as exc:
                 raise RuntimeError(f"PDF 第 {number} 页 OCR 未完成：{exc}") from None
@@ -89,7 +90,7 @@ class PDFParser:
         return {"page_number": number, "text": value, "extraction_method": method if value else "blank",
                 "error_message": "", "blocks": self._markdown_blocks(value), "ocr_trace": trace}
 
-    def iter_page_batches(self, path, ocr_client=None, force_ocr=False, progress=None, *, start_page=1):
+    def iter_page_batches(self, path, ocr_client=None, force_ocr=False, progress=None, *, start_page=1, skip_pages=None, continue_errors=False):
         pdf_path = Path(path)
         try:
             with fitz.open(pdf_path) as document:
@@ -97,11 +98,25 @@ class PDFParser:
                     raise ValueError("PDF 已加密，请提供可直接读取的文件")
                 total = len(document)
                 for number in range(max(1, int(start_page)), total+1):
+                    if number in (skip_pages or set()):
+                        continue
                     if self.memory_guard and self.memory_guard.sample("pdf_parse").state is not MemoryState.NORMAL:
                         self.memory_guard.recover("pdf_parse", self.release_resources, stage="cloud_parse",
                             file_path=str(pdf_path), page_range=(number, number), batch_size=1)
                     # Yield every page so the caller commits before the next paid call.
-                    yield [self._extract_page(document[number-1], number, ocr_client, force_ocr)]
+                    try:
+                        result = self._extract_page(document[number-1], number, ocr_client, force_ocr)
+                    except (MemoryError, MemoryLimitExceeded):
+                        raise
+                    except Exception as exc:
+                        if not continue_errors:
+                            raise
+                        yield [{"page_number": number, "text": "", "blocks": [], "extraction_method": "failed",
+                                "error_message": str(exc), "ocr_trace": dict(getattr(ocr_client, "last_trace", {}))}]
+                        if isinstance(exc, OCRUnavailable):
+                            raise
+                    else:
+                        yield [result]
                     if progress:
                         progress(number, total)
         finally:
@@ -199,7 +214,7 @@ class PDFParser:
                             "blockType": block.get("type") or "paragraph",
                             "bbox": block.get("bbox"),
                             "parser": page["extraction_method"],
-                            "ocrTrace": page.get("ocr_trace", {}),
+                            "ocrTrace": {k:v for k,v in page.get("ocr_trace", {}).items() if k not in {'relay','raw_text','text'}},
                             "parserVersion": PARSER_VERSION,
                             "chunkerVersion": CHUNKER_VERSION,
                         },

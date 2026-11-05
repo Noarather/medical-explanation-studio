@@ -22,6 +22,33 @@ class ExportsBridge(BridgeBase):
     def __init__(self, database_path: str, parent=None) -> None:
         super().__init__(parent)
         self._database_path = database_path
+        from batch_tasks import BatchTasks
+        self._tasks = BatchTasks()
+
+    def api_start(self, mode: str, set_id: str, output_dir: str = '', split_by_subject: bool = False) -> dict:
+        if mode not in {'full','incremental','issues'} or not str(set_id or '').strip():
+            raise ValueError('bad_payload: 请选择题目集和有效导出方式')
+        target = output_dir.strip() or str(default_export_dir())
+        def execute(progress):
+            progress('准备导出',0,0)
+            with DatabaseManager(self._database_path) as database:
+                if mode == 'incremental':
+                    from incremental_export import export
+                    return export(database,set_id,target,progress=progress)
+                if mode == 'issues':
+                    progress('写入问题报告',0,0)
+                    return {'path':ExportService(database).export_issues(set_id,target)}
+                from auto_review import run
+                progress('检查审核状态',0,0)
+                run(database,set_id)
+                return ExportService(database).export(set_id,target,split_by_subject,progress=progress)
+        return self._tasks.start(mode,execute)
+
+    def api_status(self, token: str) -> dict:
+        return self._tasks.status(token)
+
+    def api_active(self) -> dict:
+        return self._tasks.active() or {}
 
     def api_default_dir(self) -> dict:
         return {"path": str(default_export_dir())}

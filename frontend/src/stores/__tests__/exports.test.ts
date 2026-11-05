@@ -14,6 +14,24 @@ describe("exports store", () => {
     invokeMock.mockReset()
   })
 
+  it("轮询后台进度，运行期间阻止重复导出", async () => {
+    vi.useFakeTimers()
+    try {
+      invokeMock.mockResolvedValueOnce({token:'slow'})
+        .mockResolvedValueOnce({status:'running',stage:'写入 XLSX',current:50,total:1200})
+        .mockResolvedValueOnce({status:'completed',stage:'完成',current:1200,total:1200,result:{json:'file.json',xlsx:'file.xlsx',mapping:'map.json'}})
+        .mockResolvedValueOnce({records:[]})
+      const store=useExportsStore();store.setId='s1'
+      const completed=store.exportData()
+      await vi.advanceTimersByTimeAsync(0)
+      expect(store.progress.stage).toBe('写入 XLSX')
+      expect(store.progress.current).toBe(50)
+      await expect(store.runExport('full')).rejects.toMatchObject({code:'export_busy'})
+      await vi.advanceTimersByTimeAsync(400)
+      await completed
+      expect(store.exporting).toBe(false)
+    } finally {vi.useRealTimers()}
+  })
   it("init 加载题目集、默认目录与历史", async () => {
     invokeMock
       .mockResolvedValueOnce({ sets: SETS, subjects: [], sources: [], tags: [] })
@@ -27,17 +45,18 @@ describe("exports store", () => {
 
   it("exportData 非拆分形态生成结果行并刷新历史", async () => {
     invokeMock
-      .mockResolvedValueOnce({
+      .mockResolvedValueOnce({ token: "task1" })
+      .mockResolvedValueOnce({status:"completed",stage:"完成",current:1,total:1,result:{
         json: "D:/o/a-v2.json", xlsx: "D:/o/a-v2.xlsx",
         mapping: "D:/o/a-解析映射.json", full: "D:/o/a-v2.json",
-      })
+      }})
       .mockResolvedValueOnce({ records: [{ id: 1, export_type: "json_v2" }] })
     const store = useExportsStore()
     store.setId = "s1"
     store.outputDir = "D:/o"
     await store.exportData()
-    expect(invokeMock).toHaveBeenNthCalledWith(1, "exports", "export", {
-      set_id: "s1", output_dir: "D:/o", split_by_subject: false,
+    expect(invokeMock).toHaveBeenNthCalledWith(1, "exports", "start", {
+      mode:"full",set_id: "s1", output_dir: "D:/o", split_by_subject: false,
     })
     expect(store.resultLines.join("\n")).toContain("JSON v2：D:/o/a-v2.json")
     expect(store.resultLines.join("\n")).toContain("XLSX v2：D:/o/a-v2.xlsx")
@@ -47,7 +66,8 @@ describe("exports store", () => {
 
   it("exportData 拆分形态逐行显示文件", async () => {
     invokeMock
-      .mockResolvedValueOnce({ files: ["D:/o/a-外科学-t-v2.json", "D:/o/a-外科学-t-v2.xlsx"], mapping: "D:/o/m.json" })
+      .mockResolvedValueOnce({ token: "task2" })
+      .mockResolvedValueOnce({status:"completed",stage:"完成",current:1,total:1,result:{ files: ["D:/o/a-外科学-t-v2.json", "D:/o/a-外科学-t-v2.xlsx"], mapping: "D:/o/m.json" }})
       .mockResolvedValueOnce({ records: [] })
     const store = useExportsStore()
     store.setId = "s1"
@@ -59,7 +79,7 @@ describe("exports store", () => {
   })
 
   it("exportIssues 显示报告路径", async () => {
-    invokeMock.mockResolvedValueOnce({ path: "D:/o/问题报告-t.csv" })
+    invokeMock.mockResolvedValueOnce({token:"task3"}).mockResolvedValueOnce({status:"completed",stage:"完成",current:1,total:1,result:{ path: "D:/o/问题报告-t.csv" }})
     const store = useExportsStore()
     store.setId = "s1"
     store.outputDir = "D:/o"

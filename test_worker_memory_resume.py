@@ -13,7 +13,7 @@ def test_worker_restarts_once_at_same_physical_page_then_fails(tmp_path, monkeyp
         "database": {"path": path}, "dashscope": {"api_key": ""},
     })
     monkeypatch.setattr(worker, "_embedding", lambda *a: None)
-    monkeypatch.setattr(worker, "QwenOCRClient", lambda *a: None)
+    monkeypatch.setattr(worker, "make_ocr_client", lambda *a: None)
     progress = iter([199, 0])  # Retry may fail before its first progress callback.
 
     def fail(library_id, force, control):
@@ -40,7 +40,7 @@ def test_worker_allows_restart_after_actual_forward_progress(tmp_path, monkeypat
         "database": {"path": path}, "dashscope": {"api_key": ""},
     })
     monkeypatch.setattr(worker, "_embedding", lambda *a: None)
-    monkeypatch.setattr(worker, "QwenOCRClient", lambda *a: None)
+    monkeypatch.setattr(worker, "make_ocr_client", lambda *a: None)
     pages = iter([200, 300])
 
     def fail(library_id, force, control):

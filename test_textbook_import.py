@@ -122,7 +122,7 @@ def test_batch_partial_success_duplicate_and_retry(tmp_path):
     with DatabaseManager(bridge._database_path) as db:
         assert len(db.list_libraries()) == 1
         assert len(list(db.conn.execute("SELECT * FROM library_page_map"))) == 8
-        assert not list(db.conn.execute("SELECT * FROM jobs"))  # never consumes APIs
+        assert [r[0] for r in db.conn.execute("SELECT job_type FROM jobs")] == ['calibrate']
 
 
 def test_changed_file_requires_new_inspection(tmp_path):
@@ -174,8 +174,8 @@ def test_history_keeps_pdf_locator_and_prose_and_requests_review(tmp_path):
         assert after["evidence"][0]["pdf_page"] == 3
         assert after["evidence"][0]["source_page"] == 1
         assert after["explanation"] == "课本第3页"
-        assert after["review_status"] == "pending"
-        assert after["raw"]["explanationMeta"]["reviewWarnings"]
+        assert after["review_status"] == "approved"
+        assert after["raw"]["extensions"]["pageCalibration"]["updated"]
 
 
 def test_manual_anchors_reject_fractional_and_import_valid(tmp_path):

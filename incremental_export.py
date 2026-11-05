@@ -25,13 +25,15 @@ def capture(db, set_id, after_pk=0):
         SELECT id,raw_json FROM imported_questions WHERE set_id=? AND id>?""", (set_id, after_pk))
 
 
-def preflight(db, set_id, incremental=True):
+def preflight(db, set_id, incremental=True, *, progress=None):
     from auto_review import run
     auto = run(db, set_id)
     schema(db)
     issues, updates, unchanged = [], [], 0
     rows = db.approved_questions(set_id)
-    for source in rows:
+    for index,source in enumerate(rows,1):
+        if progress and (index == 1 or index % 50 == 0 or index == len(rows)):
+            progress('检查增量变化',index,len(rows))
         row = dict(source)
         raw = json.loads(row["raw_json"])
         raw["explanation"] = row["explanation"]
@@ -69,17 +71,18 @@ def preflight(db, set_id, incremental=True):
             "pending": pending, "issues": issues, "questions": updates}
 
 
-def export(db, set_id, output_dir):
+def export(db, set_id, output_dir, *, progress=None):
     from services import ExportService
     selected = next((row for row in db.list_question_sets() if row["id"] == set_id), None)
     if not selected:
         raise ValueError("题目集不存在")
-    result = preflight(db, set_id)
+    result = preflight(db, set_id, progress=progress)
     updates = result.pop("questions")
     target = Path(output_dir)
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     name = re.sub(r'[<>:"/\\|?*]+', "_", selected["name"]).strip() or "题目集"
     files = []
+    if progress: progress('写入增量文件',0,len(updates))
     for bank in sorted({row["bank"] for row in updates}):
         questions = [row for row in updates if row["bank"] == bank]
         path = target / f"{name}-{bank}-{stamp}-增量.json"

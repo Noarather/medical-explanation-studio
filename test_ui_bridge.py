@@ -81,7 +81,7 @@ class DashboardBridgeTest(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(
             set(payload["data"].keys()),
-            {"libraries", "files", "questions", "waiting", "pending", "unmatched", "failed"},
+            {"libraries", "files", "questions", "waiting", "pending", "unmatched", "generation_failed", "failed"},
         )
         self.assertTrue(all(isinstance(v, int) for v in payload["data"].values()))
 
@@ -128,7 +128,7 @@ class JobsBridgeTest(unittest.TestCase):
     def test_payload_specs_cover_worker_types(self) -> None:
         self.assertEqual(
             set(JOB_PAYLOAD_SPECS),
-            {"scan", "generate", "general", "general_batch",
+            {"calibrate", "scan", "generate", "general", "general_batch",
              "tag_backfill", "study_point_backfill", "memory_card_backfill", "upgrade_v2"},
         )
 
@@ -1098,6 +1098,7 @@ class ExportsBridgeTest(unittest.TestCase):
             pk1, pk2 = [row["id"] for row in database.list_questions_global()]
             database.conn.execute(
                 "UPDATE imported_questions SET pipeline_status='generated', generation_mode='textbook',"
+                " retrieval_status='matched', generation_status='generated',"
                 " explanation=? WHERE id=?", ("### 考点解析\n\n内容。", pk1))
             database.conn.execute(
                 "UPDATE imported_questions SET pipeline_status='unmatched' WHERE id=?", (pk2,))
@@ -1150,6 +1151,15 @@ class ExportsBridgeTest(unittest.TestCase):
         self.assertEqual(missing["error"]["code"], "not_found")
         no_set = self._invoke("export", set_id="", output_dir=self.out_dir)
         self.assertEqual(no_set["error"]["code"], "bad_payload")
+
+    def test_export_preserves_explicit_human_approval_without_successful_match(self) -> None:
+        with DatabaseManager(self.db_path) as database:
+            database.conn.execute("UPDATE imported_questions SET retrieval_status='unmatched' WHERE set_id=?", (self.set_id,))
+            database.conn.commit()
+        payload = self._invoke("export", set_id=self.set_id, output_dir=self.out_dir)
+        self.assertTrue(payload["ok"], payload)
+        with DatabaseManager(self.db_path) as database:
+            self.assertEqual(len(database.approved_questions(self.set_id)), 1)
 
     def test_export_creates_missing_output_dir(self) -> None:
         nested = str(Path(self.tmp.name) / "out" / "新建" / "嵌套")

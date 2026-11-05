@@ -1,23 +1,34 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, ref } from "vue"
+import { computed, inject, onMounted, ref, watch } from "vue"
 import { PhArrowClockwise, PhCheck, PhFloppyDisk, PhMagnifyingGlass, PhX } from "@phosphor-icons/vue"
 import { invoke, type BridgeError } from "../lib/bridge"
 import { useReviewStore } from "../stores/review"
+import { useJobsStore } from "../stores/jobs"
 import BlockEditor from "../components/review/BlockEditor.vue"
 import EvidencePanel from "../components/review/EvidencePanel.vue"
 import LibraryPickerModal from "../components/review/LibraryPickerModal.vue"
 import QuickReviewModal from "../components/review/QuickReviewModal.vue"
 
 const store = useReviewStore()
+const jobs = useJobsStore()
 const toast = inject<(message: string, tone?: "default" | "success" | "destructive") => void>("toast", () => {})
 const openJobs = inject<() => void>("openJobs", () => {})
 
 onMounted(() => { store.init().catch((error) => toast((error as BridgeError).message ?? String(error), "destructive")) })
+watch(() => jobs.jobs.map((job) => `${job.id}:${job.status}`).join("|"), (current, previous) => {
+  if (!previous || current === previous) return
+  const before = new Set(previous.split("|"))
+  if (jobs.jobs.some((job) => ["completed", "failed", "cancelled"].includes(job.status)
+    && [...before].some((state) => state.startsWith(`${job.id}:`) && state !== `${job.id}:${job.status}`))) {
+    run(async () => { if (!store.dirty) { await store.runAutomatic(); await store.load() } })
+  }
+})
 
 const inputClass =
   "rounded-md border border-border bg-background px-2 py-1.5 text-sm outline-none focus:ring-2 focus:ring-primary"
 
 const STATUS_OPTIONS = [
+  { label: "匹配 / 生成异常", review: "", pipeline: "exceptions" },
   { label: "已生成待审核", review: "pending", pipeline: "generated" },
   { label: "全部题目", review: "", pipeline: "" },
   { label: "等待生成", review: "pending", pipeline: "queued" },
@@ -42,6 +53,13 @@ const statusLabel = computed({
 
 const raw = computed(() => store.raw)
 const canApprove = computed(() => store.currentId !== null)
+
+function onApproveAll() {
+  confirmLeaveDirty(() => run(async () => {
+    const result = await store.approveAll()
+    toast(`已全部通过 ${result.approved} 题；跳过未生成、失败或空解析 ${result.skipped} 题`, "success")
+  }))
+}
 
 function run(action: () => unknown) {
   try {
@@ -74,6 +92,10 @@ function onOpen(id: number) {
 
 function onApplyFilters() {
   confirmLeaveDirty(() => run(() => store.applyFilters()))
+}
+
+function onSetChange() {
+  confirmLeaveDirty(() => run(async () => { await store.runAutomatic(); await store.applyFilters() }))
 }
 
 function onChangePage(delta: number) {
@@ -201,11 +223,18 @@ function onBackfill(kind: string, label: string) {
 
 <template>
   <div>
-    <div class="mb-4 flex items-center gap-2">
+    <div class="mb-4 flex flex-wrap items-center gap-2">
       <h1 class="text-xl font-semibold">审核工作台</h1>
-      <span class="text-xs text-foreground-secondary">{{ store.automatic.enabled ? '自动审核已开启；待审核队列仅保留异常题' : '自动审核已关闭' }}</span>
-      <button :class="inputClass" @click="run(async () => { await store.runAutomatic(!store.automatic.enabled); await store.load() })">{{ store.automatic.enabled ? '关闭自动审核' : '开启自动审核' }}</button>
+      <span class="text-xs text-foreground-secondary">自动审核{{ store.automatic.enabled ? '已开启' : '已关闭' }} · 累计自动通过 {{ store.automatic.approved_total }} · 匹配／生成异常 {{ store.automatic.pending }} · 等待生成 {{ store.automatic.waiting }}</span>
+      <button :class="inputClass" :disabled="store.automaticBusy" @click="run(async () => { await store.runAutomatic(!store.automatic.enabled); await store.load() })">{{ store.automatic.enabled ? '关闭自动审核' : '开启自动审核' }}</button>
+      <button :class="inputClass" :disabled="store.automaticBusy" @click="run(async () => { await store.runAutomatic(); await store.load() })">重新检查</button>
       <span class="flex-1" />
+      <button
+        class="rounded-md bg-primary px-3 py-1.5 text-sm text-onprimary hover:bg-primary-hover disabled:opacity-50"
+        :disabled="!store.setId || store.approvingAll || store.saving"
+        title="当前题目集全部已生成待审核解析，包含通识／未匹配题；不限当前分页或筛选，跳过未生成、失败和空解析。"
+        @click="onApproveAll"
+      >{{ store.approvingAll ? '正在全部通过…' : '一键全部通过' }}</button>
       <button
         class="rounded-md border border-border px-3 py-1.5 text-sm hover:bg-muted disabled:opacity-50"
         :disabled="!store.setId" @click="quickReviewOpen = true"
@@ -224,11 +253,18 @@ function onBackfill(kind: string, label: string) {
         </div>
       </div>
     </div>
-    <div class="flex gap-4" style="height: calc(100vh - 140px)">
+    <div v-if="store.automatic.enabled" class="mb-3 text-xs text-foreground-secondary">
+      本次检查 {{ store.automatic.checked }} 题，新通过 {{ store.automatic.approved }} 题。匹配成功且生成成功即自动通过，A / B 级、分数和提示信息不再构成额外审核门槛。
+      <details v-if="Object.keys(store.automatic.reasons).length" class="mt-1">
+        <summary class="cursor-pointer">查看待复核原因</summary>
+        <span v-for="(count, reason) in store.automatic.reasons" :key="reason" class="mr-3">{{ reason }}：{{ count }}</span>
+      </details>
+    </div>
+    <div class="flex gap-4" style="height: calc(100vh - 190px); min-height: 500px">
       <!-- 左栏：题目队列 -->
       <div class="flex w-72 shrink-0 flex-col rounded-lg border border-border bg-background shadow-card">
         <div class="space-y-2 border-b border-border p-3">
-          <select v-model="store.setId" :class="inputClass" class="w-full" @change="onApplyFilters()">
+          <select v-model="store.setId" :class="inputClass" class="w-full" @change="onSetChange()">
             <option value="">全部题目集</option>
             <option v-for="set in store.sets" :key="set.id" :value="set.id">
               {{ set.name }}（{{ set.question_count }}）

@@ -50,7 +50,8 @@ function n(key: string): number | null {
       <StatCard label="教材" :value="n('libraries')" to="/library" />
       <StatCard label="题目总数" :value="n('questions')" />
       <StatCard label="待生成" :value="n('waiting')" />
-      <StatCard label="待审核" :value="n('pending')" tone="warning" to="/review" />
+      <StatCard label="待人工审核" :value="n('pending')" tone="warning" to="/review" />
+      <StatCard label="生成异常" :value="n('generation_failed')" tone="destructive" to="/review" />
       <StatCard label="未匹配" :value="n('unmatched')" tone="warning" to="/questions" />
       <div class="cursor-pointer" @click="openJobs()">
         <StatCard label="失败任务" :value="n('failed')" tone="destructive" />

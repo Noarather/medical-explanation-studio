@@ -130,11 +130,18 @@ def check_textbook_import(app, window, js, folder, report_path):
     until("document.body.innerText.includes('成功导入 2 本')")
     click("关闭")
     until("document.body.innerText.includes('合成病理教材')")
-    click("自动校准页码")
-    until("Boolean(Array.from(document.querySelectorAll('button')).find(b=>b.innerText==='确认应用校准'&&!b.disabled))")
-    click("确认应用校准")
-    until("document.body.innerText.includes('校准已完成')")
-    click("关闭")
+    click("重新校准页码")
+    # The isolated scheduler is stopped; directly exercise only calibration with
+    # no credentials, never a normal worker that could load the user's keys.
+    with DatabaseManager(window.database_path) as database:
+        from page_calibration import calibrate_libraries
+        result = calibrate_libraries(database, {})
+        if result['failed'] or result['tokens']:
+            raise RuntimeError("Offline automatic calibration did not complete locally")
+        database.conn.execute("UPDATE jobs SET status='completed' WHERE job_type='calibrate'")
+        database.conn.commit()
+    # Close the jobs drawer opened by the explicit retry action, if present.
+    js("document.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}))")
     with DatabaseManager(window.database_path) as database:
         rows = database.list_libraries()
         if len(rows) != 2 or not any(r["name"] == "合成病理教材" for r in rows):
@@ -333,6 +340,7 @@ def run(report_path, *, native_scroll=False):
         from build_metadata import build_info
         app = QApplication([])
         window = MainWindow()
+        window.runner._timer.stop()
         if native_scroll:
             from PySide6.QtCore import Qt
             window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)

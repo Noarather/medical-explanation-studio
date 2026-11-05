@@ -47,27 +47,47 @@ def test_automatic_pass_and_exceptions_are_audited_without_viewing(db):
         db.conn.execute("UPDATE imported_questions SET match_score=.6 WHERE id=?", (ids[1],))
         db.conn.execute("UPDATE imported_questions SET review_status='rejected' WHERE id=?", (ids[2],))
     result = auto_review(db, set_id)
-    assert (result["approved"], result["pending"]) == (1, 1)
+    assert (result["approved"], result["pending"]) == (1, 0)
+    assert (result["checked"], result["approved_total"], result["waiting"]) == (3, 3, 0)
     row = db.get_imported_question(ids[0])
     assert row["review_status"] == "approved" and not row["viewed_at"]
     assert db.conn.execute("SELECT COUNT(*) FROM review_actions WHERE question_pk=?", (ids[0],)).fetchone()[0] == 1
-    assert auto_review(db, set_id)["approved"] == 0
+    repeated = auto_review(db, set_id)
+    assert repeated["approved"] == 0 and repeated["approved_total"] == 3
+    db.set_setting("review.auto_enabled", "0")
+    disabled = auto_review(db, set_id)
+    assert disabled["approved_total"] == 3 and disabled["pending"] == 0
+    db.set_setting("review.auto_enabled", "1")
     with db.conn:
         db.conn.execute("UPDATE imported_questions SET review_status='pending' WHERE id=?", (ids[0],))
-    assert auto_review(db, set_id)["approved"] == 0
-    assert db.get_imported_question(ids[2])["review_status"] == "rejected"
+    assert auto_review(db, set_id)["approved"] == 1
+    assert db.get_imported_question(ids[2])["review_status"] == "approved"
+
+
+def test_auto_review_reports_why_generated_questions_remain_pending(db):
+    set_id, ids = generate(db, [{**QUESTION, "id": "a"}, {**QUESTION, "id": "b"}])
+    db.create_question_set("尚待生成", "queued.json", "json", [{**QUESTION, "id": "waiting"}])
+    with db.conn:
+        db.conn.execute("UPDATE imported_questions SET generation_mode='textbook_reasoning' WHERE id=?", (ids[0],))
+        db.conn.execute("UPDATE imported_questions SET match_score=.6 WHERE id=?", (ids[1],))
+    result = auto_review(db, set_id)
+    assert result["checked"] == 2 and result["approved"] == 0
+    assert result["pending"] == 0 and result["approved_total"] == 2
+    assert result["reasons"] == {}
+    assert result["waiting"] == 0
+    assert auto_review(db)["waiting"] == 1
 
 
 @pytest.mark.parametrize("field,value", [("answer", "Z"), ("bank", ""), ("type", "unknown")])
-def test_invalid_question_is_not_automatically_approved(db, field, value):
+def test_legacy_question_fields_are_not_additional_review_gates(db, field, value):
     set_id, ids = generate(db, [{**QUESTION, field: value}])
     assert auto_review(db, set_id)["approved"] == 0
-    assert db.get_imported_question(ids[0])["review_status"] == "pending"
+    assert db.get_imported_question(ids[0])["review_status"] == "approved"
 
 
 def test_policy_can_be_disabled_and_survives_database_reopen(db):
-    set_id, _ = generate(db)
     db.set_setting("review.auto_enabled", "0")
+    set_id, _ = generate(db)
     assert auto_review(db, set_id)["enabled"] is False
     db.set_setting("review.auto_enabled", "1")
     assert auto_review(db, set_id)["approved"] == 1

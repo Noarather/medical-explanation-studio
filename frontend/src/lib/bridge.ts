@@ -43,7 +43,7 @@ export function onJobsChanged(cb: (snapshot: { jobs: unknown[] }) => void): Prom
   })
 }
 
-export function onApiTestResult(cb: (result: { provider: string; request_id?: string; ok: boolean; message: string; elapsed_ms?: number }) => void): Promise<void> {
+export function onApiTestResult(cb: (result: { provider: string; request_id?: string; ok: boolean; message: string; elapsed_ms?: number; kind?:string; models?:string[] }) => void): Promise<void> {
   return channelReady().then((objects) => {
     objects.settingsEvents.api_test_result.connect((json: string) => cb(JSON.parse(json)))
   })

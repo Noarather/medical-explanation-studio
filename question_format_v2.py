@@ -455,12 +455,12 @@ def _xlsx_row(values: Iterable[Any]) -> list[Any]:
     return [_xlsx_cell(value) for value in values]
 
 
-def write_xlsx_v2(path: str | Path, envelope: dict[str, Any]) -> None:
+def write_xlsx_v2(path: str | Path, envelope: dict[str, Any], *, normalized: bool = False, progress=None) -> None:
     from openpyxl import Workbook
-    value = make_envelope(envelope.get("questions", []), name=(envelope.get("meta") or {}).get("name", ""),
+    value = envelope if normalized else make_envelope(envelope.get("questions", []), name=(envelope.get("meta") or {}).get("name", ""),
                           bank=(envelope.get("meta") or {}).get("bank", ""), source=(envelope.get("meta") or {}).get("source", "unknown"),
                           exported_at=(envelope.get("meta") or {}).get("exportedAt", ""), tag_catalog=envelope.get("tagCatalog", []))
-    wb = Workbook(); meta_ws = wb.active; meta_ws.title = "_meta"
+    wb = Workbook(write_only=True); meta_ws = wb.create_sheet('_meta')
     meta_ws.append(_xlsx_row(["key", "value"]))
     for key, item in {"schema": value["schema"], "schemaVersion": 2, **value["meta"]}.items(): meta_ws.append(_xlsx_row([key, item]))
     meta_ws.sheet_state = "hidden"
@@ -469,7 +469,9 @@ def write_xlsx_v2(path: str | Path, envelope: dict[str, Any]) -> None:
     e_ws = wb.create_sheet("教材证据"); e_headers = ["题目ID", "序号", "教材名称", "版本", "文件名", "课本页码", "PDF页码", "相似度", "提取方式", "关键原句", "重点片段", "支持线索", "AI整理上下文", "教材原文"]; e_ws.append(_xlsx_row(e_headers))
     m_ws = wb.create_sheet("背诵知识卡"); m_ws.append(_xlsx_row(["题目ID", "序号", "标题", "独立背诵正文", "记忆提示", "对比辨析", "生成器", "生成时间", "格式版本"]))
     t_ws = wb.create_sheet("标签目录"); t_ws.append(_xlsx_row(["学科", "标签", "别名", "状态", "使用次数", "合并至"]))
-    for question in value["questions"]:
+    for question_index,question in enumerate(value["questions"],1):
+        if progress and (question_index == 1 or question_index % 50 == 0 or question_index == len(value['questions'])):
+            progress('写入 XLSX',question_index,len(value['questions']))
         option_values = [re.sub(r"^[A-E][.、．:]\s*", "", _one_line(item)) for item in (question.get("options") or [])][:5]
         option_values.extend([""] * (5 - len(option_values)))
         kp = question["knowledgePoints"] + [""] * 3; tg = question["tags"] + [""] * 3; st = question["suggestedTags"] + [""] * 3
@@ -494,7 +496,11 @@ def write_xlsx_v2(path: str | Path, envelope: dict[str, Any]) -> None:
             meta = question.get("memoryCardMeta") or {}
             m_ws.append(_xlsx_row([question.get("id"), index, item.get("title"), item.get("content"), item.get("memoryCue", ""), item.get("contrast", ""), meta.get("generator", "analysis-tool"), meta.get("generatedAt", ""), meta.get("schemaVersion", 1)]))
     for item in value["tagCatalog"]: t_ws.append(_xlsx_row([item["subject"], item["label"], "、".join(item["aliases"]), item["status"], item["usageCount"], item["mergedInto"]]))
-    wb.save(path)
+    if progress: progress('压缩 XLSX 文件',len(value['questions']),len(value['questions']))
+    try:
+        wb.save(path)
+    finally:
+        wb.close()
 
 
 def read_xlsx_v2(path: str | Path) -> dict[str, Any] | None:

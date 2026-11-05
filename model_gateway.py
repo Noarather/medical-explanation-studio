@@ -15,7 +15,7 @@ class GatewayError(RuntimeError):
         self.status_code, self.retry_after = status_code, retry_after
 
 
-def complete_native(*, protocol, base_url, api_key, model, system, prompt, temperature, max_tokens, timeout, client=None):
+def complete_native(*, protocol, base_url, api_key, model, system, prompt, temperature, max_tokens, timeout, client=None, proxy_url=''):
     base = normalized_url(base_url, protocol)
     if protocol == "anthropic":
         url = base + "/messages"
@@ -31,7 +31,7 @@ def complete_native(*, protocol, base_url, api_key, model, system, prompt, tempe
     else:
         raise ValueError("不支持的原生接口")
     owned = client is None
-    client = client or httpx.Client(timeout=timeout, follow_redirects=False)
+    client = client or httpx.Client(timeout=timeout, follow_redirects=False,**({'proxy':proxy_url} if proxy_url else {}))
     started = time.monotonic()
     try:
         response = client.post(url, headers=headers, json=body)

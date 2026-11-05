@@ -7,7 +7,8 @@ export interface LibraryRow {
   ocr_page_count: number | null; file_status: string | null; file_error: string | null
   file_name: string | null; index_fingerprint: string | null; index_state: string
   file_error_summary?: string
-  calibration?: { status?: string; mapped_pages?: number; unknown_pages?: number; segments?: unknown[] }
+  pending_build?: { status: string; message: string; failed_pages_json: string }
+  calibration?: { status?: string; mapped_pages?: number; unknown_pages?: number; failed_pages?: number; segments?: unknown[] }
 }
 
 export interface LibraryForm {

@@ -18,19 +18,32 @@ export const useExportsStore = defineStore("exports", {
     outputDir: "",
     split: false,
     exporting: false,
+    progress: { stage: "", current: 0, total: 0 },
     resultLines: [] as string[],
     history: [] as ExportRecord[],
   }),
   actions: {
-    async exportIncremental() {
+    async runExport(mode: "full" | "incremental" | "issues") {
+      if (this.exporting) throw { code: "export_busy", message: "导出正在进行，请等待完成" }
       this.exporting = true
+      this.progress = { stage: "准备导出", current: 0, total: 0 }
       try {
-        const result = await invoke<{files:string[]; report:string; ready:number; pending:number; issues:unknown[]}>("exports", "export_incremental", {
-          set_id: this.setId, output_dir: this.outputDir,
+        const { token } = await invoke<{token:string}>("exports", "start", {
+          mode, set_id: this.setId, output_dir: this.outputDir, split_by_subject: this.split,
         })
+        for (;;) {
+          const task = await invoke<{status:string;stage:string;current:number;total:number;message?:string;result?:Record<string,any>}>("exports", "status", { token })
+          this.progress = { stage: task.stage, current: task.current, total: task.total }
+          if (task.status === "completed") { this.progress.stage = "导出完成"; return task.result! }
+          if (task.status === "failed" || task.status === "cancelled") throw {code:"export_failed",message:task.message || "导出失败"}
+          await new Promise(resolve => setTimeout(resolve, 400))
+        }
+      } finally { this.exporting = false }
+    },
+    async exportIncremental() {
+        const result = await this.runExport("incremental")
         this.resultLines = [`已导出 ${result.ready} 道变更题；待审核 ${result.pending} 道；导出异常 ${result.issues.length} 道`, ...result.files, `检查报告：${result.report}`]
         await this.loadHistory()
-      } finally { this.exporting = false }
     },
     async init() {
       const options = await invoke<{ sets: { id: string; name: string; question_count: number; approved_count?: number }[] }>("questions", "filters")
@@ -51,11 +64,7 @@ export const useExportsStore = defineStore("exports", {
       if (path) this.outputDir = path
     },
     async exportData() {
-      this.exporting = true
-      try {
-        const result = await invoke<Record<string, unknown>>("exports", "export", {
-          set_id: this.setId, output_dir: this.outputDir, split_by_subject: this.split,
-        })
+        const result = await this.runExport("full")
         if (Array.isArray(result.files)) {
           this.resultLines = [
             ...(result.files as string[]).map((path) => `拆分文件：${path}`),
@@ -69,14 +78,9 @@ export const useExportsStore = defineStore("exports", {
           ]
         }
         await this.loadHistory()
-      } finally {
-        this.exporting = false
-      }
     },
     async exportIssues() {
-      const result = await invoke<{ path: string }>("exports", "export_issues", {
-        set_id: this.setId, output_dir: this.outputDir,
-      })
+      const result = await this.runExport("issues")
       this.resultLines = [`问题报告：${result.path}`]
     },
     async openFolder() {

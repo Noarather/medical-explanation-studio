@@ -260,9 +260,11 @@ def select_best_evidence(question: str, evidence: list[dict]) -> list[dict]:
 
 class LLMClient:
     def __init__(
-        self, api_key: str, base_url: str, model: str = "deepseek-v4-flash",
+        self, api_key: str, base_url: str, model: str = "deepseek-flash",
         temperature: float = 0.3, max_tokens: int = 2200, timeout_seconds: float = 180,
         *, provider: str = "deepseek", protocol: str = "openai",
+        proxy_url: str = '', extra_body: dict | None = None, thinking_mode: str = 'auto',
+        json_mode: str = 'auto', output_limit: int = 0,
     ):
         if not api_key:
             raise ValueError("请在设置中配置所选模型服务的 API Key")
@@ -275,18 +277,27 @@ class LLMClient:
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.timeout_seconds = float(timeout_seconds)
+        self.proxy_url=proxy_url
+        self.extra_body=dict(extra_body or {})
+        self.thinking_mode,self.json_mode=thinking_mode,json_mode
+        self.output_limit=int(output_limit)
         self._local = threading.local()
 
     def _thread_client(self):
         """One HTTP client per worker thread, preserving connection reuse safely."""
         client = getattr(self._local, "client", None)
         if client is None:
+            http_client = None
+            if self.proxy_url:
+                import httpx
+                http_client=httpx.Client(proxy=self.proxy_url,timeout=self.timeout_seconds,follow_redirects=False)
             client = OpenAI(
                 api_key=self.api_key,
                 base_url=self.base_url,
                 timeout=self.timeout_seconds,
                 # Retries are coordinated across workers by GenerationService.
                 max_retries=0,
+                http_client=http_client,
             )
             self._local.client = client
         return client
@@ -295,6 +306,8 @@ class LLMClient:
         self, prompt: str, *, model: str | None = None,
         thinking: bool | None = None, max_tokens: int | None = None,
     ) -> tuple[str, dict]:
+        if self.output_limit:
+            max_tokens=min(int(max_tokens or self.max_tokens),self.output_limit)
         if self.protocol != "openai":
             try:
                 return complete_native(
@@ -302,6 +315,7 @@ class LLMClient:
                     model=str(model or self.model), system="你是医学题库解析编辑。必须严格区分教材证据与一般医学知识，不得捏造教材内容。",
                     prompt=prompt, temperature=self.temperature, max_tokens=int(max_tokens or self.max_tokens),
                     timeout=self.timeout_seconds,
+                    proxy_url=self.proxy_url,
                 )
             except GatewayError as exc:
                 status = exc.status_code
@@ -320,12 +334,14 @@ class LLMClient:
             "temperature": self.temperature,
             "max_tokens": int(max_tokens or self.max_tokens),
         }
-        if thinking is not None and self.provider == "deepseek":
+        if self.thinking_mode in {'enabled','disabled'}:thinking=self.thinking_mode=='enabled'
+        if thinking is not None and (self.provider == "deepseek" or self.thinking_mode in {'enabled','disabled'}) and self.thinking_mode!='omit':
             request["extra_body"] = {"thinking": {"type": "enabled" if thinking else "disabled"}}
         # DeepSeek JSON Output prevents otherwise valid packages from being
         # rejected because of stray prose or broken delimiters.
-        if json_mode and self.provider == "deepseek":
+        if self.json_mode=='on' or (json_mode and self.provider == "deepseek" and self.json_mode!='off'):
             request["response_format"] = {"type": "json_object"}
+        request['extra_body']={**request.get('extra_body',{}),**self.extra_body}
         started = time.monotonic()
         try:
             response = client.chat.completions.create(**request)
@@ -524,6 +540,10 @@ class LLMClient:
         *, route=None,
     ) -> dict:
         matched_chunks = select_best_evidence(question_text, matched_chunks)
+        visual = getattr(self, 'visual_enricher', lambda items: [])(matched_chunks)
+        visual_context = '\n原页视觉补充（模型观察，不是教材逐字引文；只辅助理解，不得冒充原句）：\n' + json.dumps(
+            [{k: row[k] for k in ('pdf_page', 'source_page', 'textbook', 'visualSupplement') if k in row}
+             for row in visual if row.get('ok')], ensure_ascii=False) if visual else ''
         evidence_grade = str((matched_chunks[0].get("evidence_grade") if matched_chunks else "") or "B").upper()
         generation_mode = "textbook" if evidence_grade == "A" else "textbook_reasoning"
         is_case = bool(re.search(r"(?:题型：A[234]|患者|病人|主诉|现病史|查体|入院)", question_text))
@@ -541,6 +561,7 @@ class LLMClient:
 
 教材原文：
 {evidence}
+{visual_context}
 
 题目：
 {question_text}
@@ -595,7 +616,7 @@ class LLMClient:
             repair = f"""重新生成一份精简且完整的结构化解析，只输出合法 JSON。不要复述任务说明，不要代码围栏或 HTML。必须包含 explanationBlocks、briefExplanation、tags；必须有 analysis、answerBasis、pitfalls，pitfalls 使用表格；tags 有1到3个。只使用下面的题目和教材证据，不增添其他医学事实。
 题目：{question_text}
 可优先复用的标签：{json.dumps(official_tags or [], ensure_ascii=False)}
-教材证据：{evidence[:6000]}"""
+教材证据：{evidence[:6000]}{visual_context}"""
             try:
                 repaired_raw, repair_meta = self._structured_completion(
                     repair, model=route_model, thinking=False, max_tokens=3200,
@@ -627,6 +648,8 @@ class LLMClient:
             "requestCount": len(traces),
             "generationTrace": traces,
         })
+        if visual:
+            package.setdefault('extensions', {})['visualEvidence'] = visual
         return package
 
     def generate_explanation(self, question_text: str, matched_chunks: list[dict]) -> str:

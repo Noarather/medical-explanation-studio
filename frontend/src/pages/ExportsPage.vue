@@ -73,6 +73,12 @@ function onExportIssues() {
         </button>
       </div>
       <pre
+        v-if="store.exporting"
+        class="mt-4 rounded-md border border-primary/30 bg-primary/5 p-3 text-sm whitespace-pre-wrap"
+        role="status" aria-live="polite"
+      >{{ store.progress.stage }}{{ store.progress.total ? ` · ${store.progress.current} / ${store.progress.total}` : '…' }}
+导出在后台运行，可以切换页面；完成前请保持软件运行。</pre>
+      <pre
         v-if="store.resultLines.length"
         class="mt-4 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-md border border-success/40 bg-success/5 p-3 text-sm"
       >{{ store.resultLines.join("\n\n") }}</pre>

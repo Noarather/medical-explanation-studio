@@ -92,6 +92,10 @@ class MainWindow(QMainWindow):
         self.runner.start()
 
     def closeEvent(self, event) -> None:
+        if self.bridges['exports']._tasks.active():
+            QMessageBox.information(self, '导出正在运行', '请等待导出完成后再退出，以确保文件写入完整。')
+            event.ignore()
+            return
         if self.bridges["library"]._tasks.active():
             QMessageBox.information(self, "教材处理正在运行", "请等待教材识别／导入完成，或在教材库取消操作后再退出。")
             event.ignore()

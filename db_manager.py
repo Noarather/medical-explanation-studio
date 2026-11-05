@@ -112,6 +112,9 @@ class IndexBuildStage:
 
     def validate(self, expected_dimension: Optional[int] = None) -> dict:
         connection = self._connection()
+        failed = connection.execute("SELECT COUNT(*) FROM pages WHERE extraction_method='failed'").fetchone()[0]
+        if failed:
+            raise ValueError(f"待补齐 {failed} 页；新版索引尚未启用")
         page = connection.execute(
             "SELECT COUNT(*), MIN(page_number), MAX(page_number), "
             "SUM(extraction_method IN ('ocr','rapidocr_fallback','qwen_ocr_fallback','qwen_ocr')) FROM pages"
@@ -164,6 +167,12 @@ class IndexBuildStage:
         connection = self._connection()
         connection.execute("SAVEPOINT parsed_batch")
         try:
+            for page in pages:
+                prior = connection.execute("SELECT extraction_method FROM pages WHERE page_number=?", (page["page_number"],)).fetchone()
+                if prior and prior[0] != "failed":
+                    raise ValueError("成功页不可在断点恢复中重复处理")
+                connection.execute("DELETE FROM chunks WHERE page_number=?", (page["page_number"],))
+                connection.execute("DELETE FROM pages WHERE page_number=?", (page["page_number"],))
             # Unlike append_*, these two inserts must share one transaction.
             connection.executemany("INSERT INTO pages VALUES (?, ?, ?, ?)", (
                 (p["page_number"], p["extraction_method"], len(p.get("text", "")), p.get("error_message", "")) for p in pages
@@ -792,8 +801,9 @@ class DatabaseManager:
             "files": "SELECT COUNT(*) FROM textbook_files WHERE status='ready'",
             "questions": "SELECT COUNT(*) FROM imported_questions",
             "waiting": "SELECT COUNT(*) FROM imported_questions WHERE pipeline_status='queued'",
-            "pending": "SELECT COUNT(*) FROM imported_questions WHERE review_status='pending' AND pipeline_status='generated'",
-            "unmatched": "SELECT COUNT(*) FROM imported_questions WHERE pipeline_status='unmatched'",
+            "pending": "SELECT COUNT(*) FROM imported_questions WHERE review_status='pending' AND pipeline_status='generated' AND generation_status='generated'",
+            "unmatched": "SELECT COUNT(*) FROM imported_questions WHERE retrieval_status='unmatched' AND review_status='pending'",
+            "generation_failed": "SELECT COUNT(*) FROM imported_questions WHERE review_status='pending' AND (pipeline_status='error' OR generation_status IN ('provider_error','validation_error'))",
             "failed": "SELECT COUNT(*) FROM jobs WHERE status='failed'",
         }
         return {key: int(self.conn.execute(sql).fetchone()[0]) for key, sql in queries.items()}
@@ -833,7 +843,7 @@ class DatabaseManager:
         page_offset = int(page_offset)
         paths = {
             row["absolute_path"] for row in self.conn.execute(
-                "SELECT absolute_path FROM textbook_files WHERE library_id=?", (library_id,)
+                "SELECT f.absolute_path FROM textbook_files f JOIN libraries l ON l.id=f.library_id WHERE f.library_id=? AND f.absolute_path=l.root_path", (library_id,)
             ).fetchall()
         }
         with self.conn:
@@ -844,17 +854,19 @@ class DatabaseManager:
             if not paths:
                 return
             questions = self.conn.execute(
-                "SELECT id, explanation, evidence_json FROM imported_questions "
+                "SELECT id, explanation, evidence_json, raw_json FROM imported_questions "
                 "WHERE evidence_json!='[]'"
             ).fetchall()
             for question in questions:
                 evidence = json.loads(question["evidence_json"] or "[]")
                 explanation = question["explanation"] or ""
+                raw = json.loads(question['raw_json'])
+                changes = []
                 changed = False
                 for item in evidence:
                     if item.get("source_path") not in paths:
                         continue
-                    pdf_page = item.get("pdf_page", item.get("source_page"))
+                    pdf_page = item.get("pdf_page")
                     if not pdf_page:
                         continue
                     old_page = item.get("source_page")
@@ -862,15 +874,18 @@ class DatabaseManager:
                     item["pdf_page"] = int(pdf_page)
                     item["source_page"] = printed_page if printed_page > 0 else None
                     if old_page and printed_page > 0 and int(old_page) != printed_page:
-                        explanation = explanation.replace(
-                            f"第{int(old_page)}页", f"第{printed_page}页"
-                        )
+                        changes.append((item.get('textbook') or self.get_library(library_id)['name'], old_page, printed_page))
                     changed = True
                 if changed:
+                    from page_calibration import rewrite_bound_citations
+                    from question_format_v2 import normalize_evidence
+                    raw['explanation'] = explanation
+                    rewrite_bound_citations(raw, changes)
+                    raw.setdefault('explanationMeta', {})['evidence'] = normalize_evidence(evidence)
                     self.conn.execute(
-                        "UPDATE imported_questions SET explanation=?, evidence_json=?, "
+                        "UPDATE imported_questions SET explanation=?, evidence_json=?, raw_json=?, "
                         "updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (explanation, json.dumps(evidence, ensure_ascii=False), question["id"]),
+                        (raw['explanation'], json.dumps(evidence, ensure_ascii=False), json.dumps(raw, ensure_ascii=False), question["id"]),
                     )
 
     def infer_library_page_offset(self, library_id: int, force: bool = False) -> int | None:
@@ -908,7 +923,7 @@ class DatabaseManager:
     def apply_library_calibration(self, library_id: int, calibration: dict, *, commit=True) -> int:
         """Apply inspected page mapping; uncertain pages have no invented printed number.
 
-        Existing prose is preserved and marked for re-review, not globally string-replaced.
+        Only explicitly named citations are rewritten; review status is preserved.
         Caller owns the transaction when commit=False (batch import).
         """
         library = self.get_library(library_id)
@@ -928,32 +943,49 @@ class DatabaseManager:
         # A library may retain old indexed files after its source PDF is changed.
         # Calibration belongs only to the inspected current file, never those older sources.
         paths = {r[0] for r in self.conn.execute(
-            "SELECT absolute_path FROM textbook_files WHERE library_id=? AND absolute_path=?",
-            (library_id, library["root_path"]))}
+            "SELECT absolute_path FROM textbook_files WHERE library_id=? AND absolute_path=? AND (?='' OR sha256=?)",
+            (library_id, library["root_path"], calibration.get('file_sha256',''), calibration.get('file_sha256','')))}
         changed_count = 0
         if paths:
-            for row in self.conn.execute("SELECT id, evidence_json, raw_json FROM imported_questions WHERE evidence_json!='[]'").fetchall():
+            for row in self.conn.execute("SELECT id, evidence_json, raw_json, explanation FROM imported_questions WHERE evidence_json!='[]'").fetchall():
                 evidence, changed = json.loads(row["evidence_json"]), False
+                citation_changes = []
+                unresolved = []
+                bindings = {}
+                for item in evidence:
+                    key = (item.get('textbook') or item.get('source_file') or '', item.get('source_page'))
+                    bindings.setdefault(key, set()).add((item.get('source_path'), item.get('pdf_page')))
                 for item in evidence:
                     # Without a physical locator, a historical printed page must not be guessed.
-                    if item.get("source_path") not in paths or not item.get("pdf_page"):
+                    if item.get("source_path") not in paths:
+                        if not item.get('source_path') and item.get('textbook') == library['name']:
+                            unresolved.append('缺少唯一教材文件定位，历史引用保留')
+                        continue
+                    if not item.get("pdf_page"):
+                        unresolved.append('缺少物理页定位，历史引用保留')
                         continue
                     printed = mapping.get(int(item["pdf_page"]))
                     if item.get("source_page") != printed:
+                        name = item.get('textbook') or item.get('source_file') or library['name']
+                        if len(bindings.get((name,item.get('source_page')),set())) == 1:
+                            citation_changes.append((name, item.get("source_page"), printed))
+                        else:
+                            unresolved.append('同名教材／重复页码无法唯一关联正文，仅更新来源卡片')
                         item["source_page"] = printed
                         changed = True
-                if changed:
+                if changed or unresolved:
                     raw = json.loads(row["raw_json"])
                     from question_format_v2 import normalize_evidence
                     meta = raw.setdefault("explanationMeta", {})
                     meta["evidence"] = normalize_evidence(evidence)
-                    warnings = meta.setdefault("reviewWarnings", [])
-                    warning = "教材页码校准已更新，请复核解析文字中的页码引用"
-                    if warning not in warnings:
-                        warnings.append(warning)
-                    self.conn.execute("UPDATE imported_questions SET evidence_json=?, raw_json=?, review_status='pending', updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        (json.dumps(evidence, ensure_ascii=False), json.dumps(raw, ensure_ascii=False), row["id"]))
-                    changed_count += 1
+                    from page_calibration import rewrite_bound_citations
+                    raw = rewrite_bound_citations(raw, citation_changes)
+                    raw.setdefault("extensions", {})["pageCalibration"] = {"updated": True, "libraryId": library_id,
+                        "note": "页码以来源卡片为准；仅自动修正有明确教材名称的正文引用",
+                        "unresolvedReferences": sorted(set(unresolved))}
+                    self.conn.execute("UPDATE imported_questions SET evidence_json=?, raw_json=?, explanation=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (json.dumps(evidence, ensure_ascii=False), json.dumps(raw, ensure_ascii=False), raw.get("explanation", row["explanation"]), row["id"]))
+                    changed_count += int(changed)
         if commit:
             self.conn.commit()
         return changed_count
@@ -1348,7 +1380,9 @@ class DatabaseManager:
             clauses.append("review_status=?")
             params.append(review_status)
         if pipeline_status:
-            if pipeline_status == "matched_generation_error":
+            if pipeline_status == "exceptions":
+                clauses.append("(review_status NOT IN ('approved','rejected') AND (pipeline_status IN ('error','unmatched','no_library') OR (pipeline_status='generated' AND (retrieval_status!='matched' OR generation_status!='generated'))))")
+            elif pipeline_status == "matched_generation_error":
                 clauses.append("retrieval_status='matched' AND generation_status IN ('validation_error','provider_error')")
             else:
                 clauses.append("pipeline_status=?")
@@ -1378,7 +1412,9 @@ class DatabaseManager:
         if review_status:
             clauses.append("review_status=?"); params.append(review_status)
         if pipeline_status:
-            if pipeline_status == "matched_generation_error":
+            if pipeline_status == "exceptions":
+                clauses.append("(review_status NOT IN ('approved','rejected') AND (pipeline_status IN ('error','unmatched','no_library') OR (pipeline_status='generated' AND (retrieval_status!='matched' OR generation_status!='generated'))))")
+            elif pipeline_status == "matched_generation_error":
                 clauses.append("retrieval_status='matched' AND generation_status IN ('validation_error','provider_error')")
             else:
                 clauses.append("pipeline_status=?"); params.append(pipeline_status)
@@ -1404,7 +1440,9 @@ class DatabaseManager:
             clauses.append("review_status=?")
             params.append(review_status)
         if pipeline_status:
-            if pipeline_status == "matched_generation_error":
+            if pipeline_status == "exceptions":
+                clauses.append("(review_status NOT IN ('approved','rejected') AND (pipeline_status IN ('error','unmatched','no_library') OR (pipeline_status='generated' AND (retrieval_status!='matched' OR generation_status!='generated'))))")
+            elif pipeline_status == "matched_generation_error":
                 clauses.append("retrieval_status='matched' AND generation_status IN ('validation_error','provider_error')")
             else:
                 clauses.append("pipeline_status=?")
@@ -1901,7 +1939,7 @@ class DatabaseManager:
                 for item in blocks
             )
             invalid = bool(
-                missing_textbook_source or meta.get("reviewWarnings")
+                missing_textbook_source
                 or not tags or incomplete_sections or invalid_pitfalls
                 or not text or "待人工整理" in text or "模型输出无法解析" in text
                 or (text.startswith("{") and '"explanationBlocks"' in text)
@@ -1969,7 +2007,7 @@ class DatabaseManager:
             explanation = raw["explanation"]
         if status == "generated":
             generation_status = "generated"
-            retrieval_status = "matched" if mode != "general_knowledge" else (
+            retrieval_status = "matched" if evidence and mode != "general_knowledge" else (
                 "unmatched" if evidence else "no_library"
             )
         elif status == "unmatched":
@@ -1988,12 +2026,18 @@ class DatabaseManager:
             self.conn.execute(
                 """UPDATE imported_questions SET pipeline_status=?,retrieval_status=?,generation_status=?,
                    match_confidence=?,generation_mode=?,match_score=?,
-                   explanation=?, evidence_json=?, raw_json=?, error_message=?, review_status='pending',
+                   explanation=?, evidence_json=?, raw_json=?, error_message=?,
+                   review_status=CASE WHEN ? THEN review_status ELSE 'pending' END,
+                   reviewed_at=CASE WHEN ? THEN reviewed_at ELSE NULL END,
                    updated_at=CURRENT_TIMESTAMP WHERE id=?""",
                 (status, retrieval_status, generation_status, confidence, mode, float(score),
                  explanation, json.dumps(evidence, ensure_ascii=False),
-                 json.dumps(raw, ensure_ascii=False), error_message, question_pk),
+                 json.dumps(raw, ensure_ascii=False), error_message,
+                 status == 'generated' and retrieval_status == 'matched',
+                 status == 'generated' and retrieval_status == 'matched', question_pk),
             )
+            from auto_review import approve_success
+            approve_success(self, question_pk)
         if package and write_tags:
             self.sync_question_tags(row["set_id"], row["subject"])
 
@@ -2022,7 +2066,8 @@ class DatabaseManager:
         """Record a failed attempt without overwriting any previously valid explanation."""
         if status not in {"error", "unmatched", "no_library"}:
             raise ValueError("无效的失败状态")
-        fields = ["pipeline_status=?", "error_message=?", "updated_at=CURRENT_TIMESTAMP"]
+        fields = ["pipeline_status=?", "error_message=?", "review_status='pending'",
+                  "reviewed_at=NULL", "updated_at=CURRENT_TIMESTAMP"]
         params: list[object] = [status, str(error_message or "解析生成失败")[:2000]]
         available_evidence = evidence
         if available_evidence is None:
@@ -2628,6 +2673,8 @@ class DatabaseManager:
         """Return an exclusion reason, or an empty string when the result is safely reviewable."""
         if row.get("pipeline_status") != "generated" or row.get("review_status") != "pending":
             return "状态不属于待审核"
+        if row.get("generation_mode") == "textbook_reasoning":
+            return "仅 A 级教材解析可自动通过"
         if row.get("generation_mode") != "textbook":
             return "不是教材解析"
         if str(row.get("error_message") or "").strip():
@@ -2748,6 +2795,36 @@ class DatabaseManager:
                     (int(row["id"]), note),
                 )
         return {"approved": len(rows), "skipped": skipped}
+
+    def approve_all_pending(self, set_id: str) -> dict:
+        """Explicit human batch approval across all pages of one selected set."""
+        set_id = str(set_id or '').strip()
+        if not set_id:
+            raise ValueError('请先选择题目集')
+        approved = skipped = 0
+        with self.conn:
+            self.conn.execute('BEGIN IMMEDIATE')
+            if not self.conn.execute('SELECT 1 FROM question_sets WHERE id=?', (set_id,)).fetchone():
+                raise ValueError('题目集不存在')
+            rows = self.conn.execute("SELECT * FROM imported_questions WHERE set_id=? AND review_status='pending' ORDER BY id", (set_id,)).fetchall()
+            stamp = datetime.now(timezone.utc).isoformat()
+            for row in rows:
+                if row['pipeline_status'] != 'generated' or row['generation_status'] != 'generated' or not str(row['explanation'] or '').strip():
+                    skipped += 1
+                    continue
+                try:
+                    raw = json.loads(row['raw_json'])
+                    if not isinstance(raw, dict):
+                        raise ValueError('Invalid question')
+                except (ValueError, TypeError):
+                    skipped += 1
+                    continue
+                meta = raw.get('explanationMeta') if isinstance(raw.get('explanationMeta'), dict) else {}
+                raw['explanationMeta'] = {**meta, 'reviewedAt': stamp}
+                self.conn.execute("UPDATE imported_questions SET review_status='approved',raw_json=?,reviewed_at=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (json.dumps(raw,ensure_ascii=False),stamp,row['id']))
+                self.conn.execute("INSERT INTO review_actions(question_pk,action,note) VALUES(?,'approved','人工一键全部通过：当前题目集全部已生成待审核解析，包含通识／未匹配结果')", (row['id'],))
+                approved += 1
+        return {'approved': approved, 'skipped': skipped}
 
     def review_question(self, question_pk: int, action: str, explanation: str, note: str = "") -> None:
         if action not in {"approved", "rejected", "pending"}:

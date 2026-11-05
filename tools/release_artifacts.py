@@ -119,7 +119,7 @@ def main():
     elif args.action == "record":
         verify(args.root, json.loads((release / "SOURCE-MANIFEST.json").read_text(encoding="utf-8")))
         tests = test_counts(release / "checks/python.xml", release / "checks/frontend.json")
-        for name in ("parser.json", "ui.json"):
+        for name in ("parser.json", "ui.json", "ui-scroll.json"):
             report = json.loads((release / "checks" / name).read_text(encoding="utf-8"))
             if not report.get("ok"):
                 raise ValueError(f"Packaged check failed: {name}")

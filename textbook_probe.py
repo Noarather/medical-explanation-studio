@@ -158,7 +158,7 @@ class TextbookInspector:
                 Path(path).unlink(missing_ok=True)
         return "\n".join(lines).strip()
 
-    def inspect(self, path, progress=lambda stage, current, total: None):
+    def inspect(self, path, progress=lambda stage, current, total: None, *, cloud=True):
         source = Path(path).resolve()
         if source.suffix.lower() != ".pdf" or not source.is_file():
             raise ValueError("请选择可访问的 PDF 文件")
@@ -183,21 +183,20 @@ class TextbookInspector:
                 except Exception:
                     warnings.append(f"PDF 第 {i+1} 页无法读取，请核对")
             metadata = infer_metadata(source.name, (doc.metadata or {}).get("title", ""), "\n".join(front))
-            # Bounded cloud OCR: adjacent triples distributed through scanned pages.
-            # No unobserved long gap is assigned a guessed page offset.
-            sampled = scan_pages
-            if len(sampled) > 60:
-                picks = {round(j*(len(sampled)-3)/19)+k for j in range(20) for k in range(3)}
-                sampled = [scan_pages[i] for i in sorted(picks)]
-                warnings.append("扫描页较多，本次云端 OCR 抽样最多 60 页；未确认区间请手动校准")
+            # Import preview may inspect front matter only; durable full-book
+            # calibration runs after import in page_calibration.
+            metadata_only = cloud == 'metadata'
+            sampled = ([i for i in scan_pages if i < 3] if not metadata['subject'] or not metadata['version'] else []) if metadata_only else scan_pages if cloud else []
             ocr_failed = False
             for j, i in enumerate(sampled):
                 progress("云端 OCR 校准", j+1, len(sampled))
                 try:
-                    full = i < 3 and (not metadata["subject"] or not metadata["version"])
+                    full = metadata_only or (i < 3 and (not metadata["subject"] or not metadata["version"]))
                     text = self._ocr_text(doc[i], margins=not full)
                     if full:
                         front.append(text)
+                        if metadata_only:
+                            continue
                         text = self._ocr_text(doc[i], margins=True)
                     for line in text.splitlines():
                         match = NUMBER.fullmatch(unicodedata.normalize("NFKC", line))

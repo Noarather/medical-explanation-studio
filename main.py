@@ -55,6 +55,8 @@ def resolved_config(path: str, database_override: str | None = None) -> dict:
             config[section][key] = database.get_setting(setting, config[section][key])
         from ocr_client import effective_ocr_model
         config["dashscope"]["ocr_model"] = effective_ocr_model(config["dashscope"]["ocr_model"])
+        if config['deepseek']['model'] in {'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp', 'deepseek-v4.1-flash'}:
+            config['deepseek']['model'] = 'deepseek-flash'
         config["retrieval"]["similarity_threshold"] = float(database.get_setting("similarity_threshold", config["retrieval"]["similarity_threshold"]))
         rerank = config["retrieval"].setdefault("rerank", {})
         enabled = str(database.get_setting("rerank_enabled", rerank.get("enabled", True))).strip().lower()
@@ -99,6 +101,7 @@ def resolved_config(path: str, database_override: str | None = None) -> dict:
         model_settings = {key: database.get_setting(key, default) for key, default in MODEL_SETTINGS_DEFAULTS.items()}
         model_settings["generation_hard_model"] = generation["hard_model"]
         config["llm"] = select_model(model_settings, store, config["deepseek"])
+        generation['hard_model']=config['llm']['hard_model'] or config['llm']['model']
         if config["llm"]["provider"] != "deepseek":
             generation["hard_model"] = config["llm"]["hard_model"] or config["llm"]["model"]
             generation["hard_use_pro"] = generation["hard_use_pro"] and bool(config["llm"]["hard_model"])
@@ -114,12 +117,16 @@ def embedding_client(config: dict):
 def llm_client(config: dict):
     from llm_client import LLMClient
     section = config.get("llm", config["deepseek"])
-    return LLMClient(
+    client = LLMClient(
         section["api_key"], section["base_url"], section["model"],
         section["temperature"], section["max_tokens"],
-        config.get("generation", {}).get("request_timeout_seconds", 180),
+        section.get('timeout_seconds',config.get("generation", {}).get("request_timeout_seconds", 180)),
         provider=section.get("provider", "deepseek"), protocol=section.get("protocol", "openai"),
+        **{key:section[key] for key in ('proxy_url','extra_body','thinking_mode','json_mode','output_limit') if key in section},
     )
+    from evidence_vision import EvidenceVision
+    client.visual_enricher = EvidenceVision(config['database']['path'], config).enrich
+    return client
 
 
 def command_library_add(args, config: dict) -> None:
@@ -127,14 +134,17 @@ def command_library_add(args, config: dict) -> None:
         library_id = database.add_library(
             args.name, args.subject, args.path, args.version, args.page_offset
         )
+        from page_calibration import enqueue
+        enqueue(database, library_id)
+        database.conn.commit()
     print(json.dumps({"library_id": library_id}, ensure_ascii=False))
 
 
 def command_scan(args, config: dict) -> None:
-    from ocr_client import QwenOCRClient
+    from ocr_client import make_ocr_client
     from services import TextbookService
     section = config["dashscope"]
-    ocr = QwenOCRClient(section["api_key"], section["ocr_model"], section.get("base_url", ""))
+    ocr = make_ocr_client(config)
     with DatabaseManager(config["database"]["path"]) as database:
         result = TextbookService(database, config, embedding_client(config), ocr).scan_library(args.library_id, args.force_ocr)
     print(json.dumps(result, ensure_ascii=False))

@@ -1,7 +1,7 @@
 {
   "name": "medexplain-frontend",
   "private": true,
-  "version": "2.2.3",
+  "version": "2.2.8",
   "type": "module",
   "scripts": {
     "dev": "vite",

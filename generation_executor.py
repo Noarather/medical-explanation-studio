@@ -81,7 +81,7 @@ class GenerationRoute:
     complexity_score: int
     reasons: list[str]
     max_tokens: int
-    fallback_model: str = "deepseek-v4-flash"
+    fallback_model: str = "deepseek-flash"
 
     def as_dict(self) -> dict:
         return {
@@ -95,7 +95,7 @@ class GenerationRoute:
 
 def route_generation(question: dict, retrieval: dict, settings: dict) -> GenerationRoute:
     """Choose a model locally; retrieval confidence is deliberately not a difficulty signal."""
-    flash = str(settings.get("flash_model") or settings.get("model") or "deepseek-v4-flash")
+    flash = str(settings.get("flash_model") or settings.get("model") or "deepseek-flash")
     pro = str(settings.get("hard_model") or "deepseek-v4-pro")
     smart = bool(settings.get("smart_routing", True))
     allow_pro = bool(settings.get("hard_use_pro", True)) and not bool(settings.get("force_flash", False))
