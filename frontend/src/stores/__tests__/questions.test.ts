@@ -110,4 +110,45 @@ describe("questions store", () => {
     expect(invokeMock).toHaveBeenNthCalledWith(1, "questions", "trash_purge", { trash_ids: [11] })
     expect(store.trashTotal).toBe(0)
   })
+
+  it("较晚返回的旧列表和全选不能覆盖新筛选", async () => {
+    const store = useQuestionsStore()
+    let oldList!: (x: unknown) => void
+    let oldSelection!: (x: unknown) => void
+    invokeMock.mockImplementationOnce(() => new Promise(resolve => { oldList = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { oldSelection = resolve }))
+      .mockResolvedValueOnce({ rows: [ROW], total: 1 })
+    const pending = [store.load(), store.selectAllFiltered()]
+    store.selected = [23]
+    await store.applyFilters()
+    oldList({ rows: [], total: 0 })
+    oldSelection({ ids: [23, 24] })
+    await Promise.all(pending)
+    expect(store.selected).toEqual([])
+    expect(store.total).toBe(1)
+    expect(store.loading).toBe(false)
+  })
+
+  it("删除末页后回到有效页，关闭详情后迟到的请求不再打开", async () => {
+    const store = useQuestionsStore()
+    store.page = 2
+    invokeMock.mockResolvedValueOnce({ rows: [], total: 200 }).mockResolvedValueOnce({ rows: [ROW], total: 200 })
+    await store.load()
+    expect(store.page).toBe(0)
+    expect(store.rows[0].id).toBe(1)
+    invokeMock.mockResolvedValueOnce(ROW)
+    const pending = store.openDetail(1)
+    store.closeDetail()
+    await pending
+    expect(store.detailOpen).toBe(false)
+  })
+
+  it("回收站启动不读题库列表和筛选器", async () => {
+    const store = useQuestionsStore()
+    store.tab = "trash"
+    invokeMock.mockResolvedValueOnce({ rows: [], total: 0 })
+    await store.init()
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    expect(invokeMock).toHaveBeenCalledWith("questions","trash_list",expect.anything())
+  })
 })

@@ -61,6 +61,9 @@ def resolved_config(path: str, database_override: str | None = None) -> dict:
         rerank = config["retrieval"].setdefault("rerank", {})
         enabled = str(database.get_setting("rerank_enabled", rerank.get("enabled", True))).strip().lower()
         rerank["enabled"] = enabled in {"1", "true", "yes", "on"}
+        rerank["dynamic"] = str(database.get_setting("rerank_dynamic", "false")).lower() == "true"
+        for key, default in (("request_cache", "true"), ("dense_books", "false"), ("resolve_conflicts", "false"), ("parent_child", "false")):
+            config["retrieval"][key] = str(database.get_setting(key, default)).lower() == "true"
         rerank["model"] = str(database.get_setting("rerank_model", rerank.get("model", "qwen3-rerank")))
         rerank["candidate_count"] = min(100, max(1, int(database.get_setting(
             "rerank_candidate_count", rerank.get("candidate_count", 20)
@@ -82,6 +85,9 @@ def resolved_config(path: str, database_override: str | None = None) -> dict:
         generation["adaptive_concurrency"] = adaptive in {"1", "true", "yes", "on"}
         for setting, key, default in (
             ("generation_smart_routing", "smart_routing", True),
+            ("generation_compact_output", "compact_output", True),
+            ("generation_verify_conflicts", "verify_conflicts", True),
+            ("generation_economy_routing", "economy_routing", False),
             ("generation_hard_use_pro", "hard_use_pro", True),
             ("generation_force_flash", "force_flash", False),
         ):
@@ -124,8 +130,12 @@ def llm_client(config: dict):
         provider=section.get("provider", "deepseek"), protocol=section.get("protocol", "openai"),
         **{key:section[key] for key in ('proxy_url','extra_body','thinking_mode','json_mode','output_limit') if key in section},
     )
+    client.compact_output = config.get("generation", {}).get("compact_output", True)
+    client.verify_conflicts = config.get("generation", {}).get("verify_conflicts", True)
     from evidence_vision import EvidenceVision
     client.visual_enricher = EvidenceVision(config['database']['path'], config).enrich
+    from mnemonic_library import MnemonicCatalog
+    client.mnemonic_provider = MnemonicCatalog(config['database']['path']).candidates
     return client
 
 

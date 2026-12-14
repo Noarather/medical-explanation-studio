@@ -16,7 +16,6 @@ const openJobs = inject<() => void>("openJobs", () => {})
 
 onMounted(() => {
   store.load().catch((error) => toast((error as BridgeError).message ?? String(error), "destructive"))
-  jobs.init().catch((error) => toast((error as BridgeError).message ?? String(error), "destructive"))
 })
 
 // Job snapshots arrive continuously; reload only when a scan changes state,

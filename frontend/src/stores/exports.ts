@@ -46,11 +46,10 @@ export const useExportsStore = defineStore("exports", {
         await this.loadHistory()
     },
     async init() {
-      const options = await invoke<{ sets: { id: string; name: string; question_count: number; approved_count?: number }[] }>("questions", "filters")
+      const options = await invoke<{ sets: { id: string; name: string; question_count: number; approved_count?: number }[] }>("imports", "list_sets")
       this.sets = options.sets
       if (this.sets.length && !this.setId) this.setId = this.sets[0].id
-      const dir = await invoke<{ path: string }>("exports", "default_dir")
-      if (!this.outputDir) this.outputDir = dir.path
+      if (!this.outputDir) this.outputDir = (await invoke<{ path: string }>("exports", "default_dir")).path
       await this.loadHistory()
     },
     async loadHistory() {

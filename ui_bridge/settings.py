@@ -30,6 +30,14 @@ SETTINGS_DEFAULTS: dict[str, str] = {
     "generation_concurrency": "8",
     "generation_adaptive_concurrency": "true",
     "generation_smart_routing": "true",
+    "generation_compact_output": "true",
+    "generation_verify_conflicts": "true",
+    "generation_economy_routing": "false",
+    "rerank_dynamic": "false",
+    "request_cache": "true",
+    "dense_books": "false",
+    "resolve_conflicts": "false",
+    "parent_child": "false",
     "generation_hard_use_pro": "true",
     "generation_force_flash": "false",
     "generation_hard_model": "deepseek-v4-pro",
@@ -48,6 +56,29 @@ class SettingsBridge(BridgeBase):
     def api_build_info(self) -> dict:
         from build_metadata import build_info
         return build_info()
+
+    def api_mnemonic_status(self) -> dict:
+        from mnemonic_library import catalog_info
+        with DatabaseManager(self._database_path) as database:
+            return catalog_info(database.conn)
+
+    def api_import_mnemonics(self, replace_active: bool = False) -> dict:
+        from PySide6.QtWidgets import QFileDialog
+        from mnemonic_library import import_catalog
+        if type(replace_active) is not bool:
+            raise ValueError('替换状态必须为布尔值')
+        path, _filter = QFileDialog.getOpenFileName(None, '替换当前口诀库' if replace_active else '导入私人口诀库', '', '口诀文件 (*.md *.docx)')
+        if not path:
+            return {'cancelled': True}
+        with DatabaseManager(self._database_path) as database:
+            return import_catalog(database.conn, path, replace_active=replace_active)
+
+    def api_mnemonic_enabled(self, enabled: bool) -> dict:
+        if type(enabled) is not bool:
+            raise ValueError('启用状态必须为布尔值')
+        with DatabaseManager(self._database_path) as database:
+            database.set_setting('mnemonic_library_enabled', 'true' if enabled else 'false')
+        return self.api_mnemonic_status()
 
     def api_get(self) -> dict:
         with DatabaseManager(self._database_path) as database:

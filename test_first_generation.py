@@ -33,6 +33,33 @@ def test_whole_batch_snapshot_and_duplicate_guard(setup_batch):
         bridge.api_first_generation_start("batch", preview["token"], [1], True)
 
 
+def test_browse_does_not_compete_for_writer_lock(setup_batch):
+    bridge, path = setup_batch
+    with DatabaseManager(path) as db:
+        db.conn.execute("BEGIN IMMEDIATE")
+        try:
+            db.conn.execute("UPDATE imported_questions SET subject='正在写入' WHERE id=1")
+            assert bridge.api_filters()["subjects"] == ["测试"]
+            assert bridge.api_list()["total"] == 505
+            assert bridge.api_first_generation_preview("batch")["count"] == 505
+        finally:
+            db.conn.rollback()
+
+
+def test_source_index_and_legacy_preview(setup_batch):
+    bridge,path=setup_batch
+    with DatabaseManager(path) as db:
+        db.conn.execute("UPDATE imported_questions SET explanation=? WHERE id=1",("\n\u3000\t",))
+        db.conn.execute("UPDATE imported_questions SET raw_json=? WHERE id=2",
+                        (json.dumps(dict(questionSource="样例",briefExplanation="简析")),))
+        db.conn.commit()
+        assert db.all_question_sources()==["样例"]
+        assert db.list_question_ids_global(question_source="样例")==[2]
+        assert bridge.api_first_generation_preview("batch")["previous"]==1
+        db.conn.execute("UPDATE imported_questions SET raw_json='{}' WHERE id=2")
+        assert not db.all_question_sources()
+
+
 def test_regenerate_all_including_existing_reviewed_and_failed(setup_batch):
     bridge, path = setup_batch
     preview = bridge.api_first_generation_preview("batch")

@@ -49,6 +49,12 @@ export const useQuestionsStore = defineStore("questions", {
     pageSize: 200,
     selected: [] as number[],
     loading: false,
+    listRequest: 0,
+    selectionRequest: 0,
+    filtersRequest: 0,
+    detailRequest: 0,
+    trashRequest: 0,
+    trashLoading: false,
     detail: null as Record<string, unknown> | null,
     detailOpen: false,
     lastExportCount: 0,
@@ -64,50 +70,74 @@ export const useQuestionsStore = defineStore("questions", {
     trashPageCount(): number { return Math.max(1, Math.ceil(this.trashTotal / this.pageSize)) },
   },
   actions: {
-    async init() {
+    async init(): Promise<void> {
+      if (this.tab === "trash") return this.loadTrash()
       await Promise.all([this.loadFilters(), this.load()])
     },
     async loadFilters() {
-      this.filterOptions = await invoke("questions", "filters")
+      const request = ++this.filtersRequest
+      const options = await invoke<typeof this.filterOptions>("questions", "filters")
+      if (request === this.filtersRequest) this.filterOptions = options
     },
-    async load() {
+    async load(): Promise<void> {
+      const request = ++this.listRequest
       this.loading = true
       try {
         const response = await invoke<{ rows: QuestionRow[]; total: number }>(
           "questions", "list", { ...this.filters, limit: this.pageSize, offset: this.page * this.pageSize })
-        this.rows = response.rows
+        if (request !== this.listRequest) return
         this.total = response.total
+        if (!response.rows.length && this.page >= this.pageCount) {
+          this.page = this.pageCount - 1
+          return this.load()
+        }
+        this.rows = response.rows
+      } catch (error) {
+        if (request !== this.listRequest) return
+        this.rows = []
+        this.total = 0
+        this.clearSelection()
+        throw error
       } finally {
-        this.loading = false
+        if (request === this.listRequest) this.loading = false
       }
     },
     async applyStatusOption(option: StatusOption) {
       this.filters.review_status = option.review_status
       this.filters.pipeline_status = option.pipeline_status
+      await this.applyFilters()
+    },
+    async applyFilters() {
+      this.clearSelection()
+      this.closeDetail()
       this.page = 0
       await this.load()
     },
-    async applyFilters() {
-      this.page = 0
-      await this.load()
+    async resetFilters() {
+      this.filters = { ...EMPTY_FILTERS }
+      await this.applyFilters()
     },
     async changePage(delta: number) {
       this.page = Math.min(this.pageCount - 1, Math.max(0, this.page + delta))
       await this.load()
     },
     toggleSelected(id: number) {
+      ++this.selectionRequest
       this.selected = this.selected.includes(id)
         ? this.selected.filter((item) => item !== id)
         : [...this.selected, id]
     },
     selectPage() {
+      ++this.selectionRequest
       this.selected = [...new Set([...this.selected, ...this.rows.map((row) => row.id)])]
     },
     async selectAllFiltered() {
+      const request = ++this.selectionRequest
       const response = await invoke<{ ids: number[] }>("questions", "ids", { ...this.filters })
-      this.selected = response.ids
+      if (request === this.selectionRequest) this.selected = response.ids
     },
     clearSelection() {
+      ++this.selectionRequest
       this.selected = []
     },
     async bulkSetSubject(subject: string) {
@@ -136,17 +166,42 @@ export const useQuestionsStore = defineStore("questions", {
         "questions", "export_selected", { question_pks: this.selected, path })
       this.lastExportCount = saved.count
     },
+    closeDetail() {
+      ++this.detailRequest
+      this.detailOpen = false
+      this.detail = null
+    },
     async openDetail(id: number) {
-      this.detail = await invoke("questions", "detail", { question_pk: id })
+      const request = ++this.detailRequest
+      const detail = await invoke<Record<string, unknown>>("questions", "detail", { question_pk: id })
+      if (request !== this.detailRequest) return
+      this.detail = detail
       this.detailOpen = true
     },
     // --- trash tab ---
-    async loadTrash() {
-      const response = await invoke<{ rows: TrashRow[]; total: number }>(
-        "questions", "trash_list",
-        { search: this.trashSearch, limit: this.pageSize, offset: this.trashPage * this.pageSize })
-      this.trashRows = response.rows
-      this.trashTotal = response.total
+    async loadTrash(): Promise<void> {
+      const request = ++this.trashRequest
+      this.trashLoading = true
+      try {
+        const response = await invoke<{ rows: TrashRow[]; total: number }>(
+          "questions", "trash_list",
+          { search: this.trashSearch, limit: this.pageSize, offset: this.trashPage * this.pageSize })
+        if (request !== this.trashRequest) return
+        this.trashTotal = response.total
+        if (!response.rows.length && this.trashPage >= this.trashPageCount) {
+          this.trashPage = this.trashPageCount - 1
+          return this.loadTrash()
+        }
+        this.trashRows = response.rows
+      } catch (error) {
+        if (request !== this.trashRequest) return
+        this.trashRows = []
+        this.trashTotal = 0
+        this.trashSelected = []
+        throw error
+      } finally {
+        if (request === this.trashRequest) this.trashLoading = false
+      }
     },
     toggleTrashSelected(id: number) {
       this.trashSelected = this.trashSelected.includes(id)

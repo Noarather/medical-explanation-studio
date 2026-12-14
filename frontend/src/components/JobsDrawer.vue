@@ -27,6 +27,7 @@ const STATUS_BADGE: Record<string, string> = {
   cancelled: "bg-muted text-foreground-secondary",
 }
 const TYPE_LABELS: Record<string, string> = {
+  answer_check: "答案校对",
   scan: "索引", generate: "生成解析", general: "通识生成", general_batch: "批量通识生成",
   tag_backfill: "补齐题目标签", study_point_backfill: "补齐复习考点",
   memory_card_backfill: "生成背诵知识卡", upgrade_v2: "升级 v2",
@@ -111,8 +112,8 @@ async function clearFinished() {
             {{ job.progress_current }}/{{ job.progress_total }}<template v-if="job.message"> · {{ job.message }}</template>
           </div>
         </div>
-        <div v-else-if="job.status === 'failed' && job.error" class="mt-2 text-xs text-destructive">
-          {{ job.error }}
+        <div v-else-if="job.status === 'failed' && (job.error || job.error_message)" class="mt-2 text-xs text-destructive">
+          {{ job.error || job.error_message }}
         </div>
         <div v-else-if="job.message" class="mt-2 text-xs text-foreground-secondary">{{ job.message }}</div>
 
@@ -129,7 +130,7 @@ async function clearFinished() {
             class="flex h-7 items-center gap-1 rounded-md px-2 text-xs text-foreground-secondary transition-colors duration-fast hover:bg-muted"
             @click="jobs.control(job.id, 'resume')"
           >
-            <PhPlay :size="14" /> 继续
+            <PhPlay :size="14" /> {{ job.message?.includes('API 欠费') ? '充值后继续' : '继续' }}
           </button>
           <button
             class="flex h-7 items-center gap-1 rounded-md px-2 text-xs text-destructive transition-colors duration-fast hover:bg-muted"
@@ -138,6 +139,10 @@ async function clearFinished() {
             <PhStop :size="14" /> 取消
           </button>
         </div>
+        <details v-if="job.status === 'paused' && (job.error_message || job.error)" class="mt-2 break-words text-xs text-destructive">
+          <summary>查看接口错误详情</summary>
+          {{ job.error_message || job.error }}
+        </details>
       </div>
     </div>
 

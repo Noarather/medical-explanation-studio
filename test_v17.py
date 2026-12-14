@@ -84,7 +84,7 @@ class StructuredAndParserTests(unittest.TestCase):
 
 
 class RetrievalFinalizationTests(unittest.TestCase):
-    def test_one_rerank_call_composite_trace_and_book_diversity(self):
+    def test_one_rerank_call_and_physical_page_diversity(self):
         class FakeReranker:
             def __init__(self): self.calls = 0
             def rerank(self, query, documents):
@@ -94,9 +94,9 @@ class RetrievalFinalizationTests(unittest.TestCase):
         reranker = FakeReranker()
         service = GenerationService(SimpleNamespace(), config, None, None, reranker=reranker)
         result = service._finalize_retrieval({"prompt_text": "题干", "raw": {"question": "题干", "answer": "A", "options": ["A. 正确"]}}, {"matched_chunks": [
-            {"chunk_id": 1, "text": "a", "textbook": "书甲", "score": .9},
-            {"chunk_id": 2, "text": "b", "textbook": "书乙", "score": .7},
-            {"chunk_id": 3, "text": "c", "textbook": "书乙", "score": .6},
+            {"chunk_id": 1, "text": "a", "source_file": "甲.pdf", "pdf_page": 1, "score": .9},
+            {"chunk_id": 2, "text": "b", "source_file": "甲.pdf", "pdf_page": 2, "score": .7},
+            {"chunk_id": 3, "text": "c", "source_file": "甲.pdf", "pdf_page": 2, "score": .6},
         ]})
         self.assertEqual(reranker.calls, 1)
         self.assertTrue(result["retrieval_trace"]["succeeded"])

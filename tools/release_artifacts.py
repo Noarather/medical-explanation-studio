@@ -29,12 +29,12 @@ def source_files(root):
     root = Path(root).resolve()
     files = {p for p in root.iterdir() if p.is_file() and p.suffix.lower() in
              {".py", ".md", ".ps1", ".spec", ".iss", ".ini"}}
-    for name in (".gitignore", ".gitattributes", "LICENSE", "NOTICE", "config.yaml", "requirements.txt", "requirements-eval.txt", "version_info.txt",
-                 "frontend/package.json", "frontend/package-lock.json", "frontend/index.html", "models/MODEL-MANIFEST.json"):
+    for name in (".gitignore", "config.yaml", "requirements.txt", "requirements-eval.txt", "version_info.txt",
+                 "frontend/package.json", "frontend/package-lock.json", "frontend/index.html"):
         if (root / name).is_file():
             files.add(root / name)
     files.update(p for p in (root / "frontend").glob("*") if p.is_file() and p.suffix in {".ts", ".js", ".json", ".cjs"})
-    for folder in ("ui_bridge", "tools", "docs", "evals", "assets", "schema", "frontend/src", "frontend/public"):
+    for folder in ("ui_bridge", "tools", "docs", "evals", "assets", "frontend/src", "frontend/public"):
         for path in (root / folder).rglob("*"):
             if path.is_file() and not any(part.startswith(".") or part == "__pycache__" for part in path.relative_to(root).parts):
                 if path.suffix.lower() in {".py", ".md", ".json", ".jsonl", ".ts", ".js", ".vue", ".css", ".svg", ".ico", ".html"}:

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue"
+import EvidenceContext from "./EvidenceContext.vue"
 import { PhX } from "@phosphor-icons/vue"
 import { useQuestionsStore } from "../stores/questions"
 
@@ -71,6 +72,7 @@ function close() { emit("update:open", false) }
               <template v-if="item.score != null"> · 相似度 {{ Number(item.score).toFixed(3) }}</template>
             </div>
             <p class="mt-1 line-clamp-3">{{ item.text || item.quote }}</p>
+            <EvidenceContext :item="item" />
           </li>
         </ul>
       </div>

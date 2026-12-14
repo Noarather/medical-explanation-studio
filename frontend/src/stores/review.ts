@@ -7,6 +7,7 @@ export interface ReviewListRow {
   prompt_text: string; pipeline_status: string; review_status: string
   match_score: number | null; evidence_grade: string; updated_at: string
   review_reason?: string
+  answer_check?: string
 }
 
 export interface ReviewFields {
@@ -51,7 +52,7 @@ export const useReviewStore = defineStore("review", {
   actions: {
     async init() {
       const options = await invoke<{ sets: { id: string; name: string; question_count: number }[] }>(
-        "questions", "filters")
+        "imports", "list_sets")
       this.sets = options.sets
       await this.runAutomatic()
       await this.load()

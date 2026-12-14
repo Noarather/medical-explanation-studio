@@ -34,6 +34,15 @@ def approve_success(database, question_pk):
     row = dict(source)
     if exception_reason(database, row):
         return False
+    # A later decision to keep the key does not fix a conflicting explanation.
+    if '"answerConflict"' in row["raw_json"]:
+        ext = json.loads(row["raw_json"]).get("extensions") or {}
+        policy = ext.get("generationPedagogy")
+        if isinstance(policy, dict) and policy.get("answerConflict") is True:
+            return False
+    if database.conn.execute("""SELECT 1 FROM answer_checks WHERE question_pk=?
+            AND status IN ('different','uncertain')""", (question_pk,)).fetchone():
+        return False
     fingerprint = hashlib.sha256(json.dumps(
         [row.get(k) for k in ("raw_json", "evidence_json", "explanation", "retrieval_status", "generation_status")],
         ensure_ascii=False).encode()).hexdigest()

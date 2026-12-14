@@ -13,6 +13,31 @@ MAX_PDF_BASE64_BYTES = 60 * 1024 * 1024
 
 
 class ReviewBridge(BridgeBase):
+    def api_check_answers(self, set_id: str, question_ids=None, single=False, token="", consent=False):
+        from answer_check import preview
+        with DatabaseManager(self._database_path) as db:
+            if consent is True:
+                db.conn.execute("BEGIN IMMEDIATE")
+            plan = preview(db, set_id, question_ids, single)
+            ids = plan.pop("ids")
+            if consent is not True:
+                return plan
+            if not ids or token != plan["token"]:
+                raise ValueError("校对范围已变化，请重新确认")
+            if db.conn.execute("""SELECT 1 FROM jobs WHERE job_type='answer_check'
+                    AND status IN ('queued','running','paused') AND json_extract(payload_json,'$.set_id')=?""",
+                    (set_id,)).fetchone():
+                raise ValueError("该题目集已有校对任务，请先在任务中心处理")
+            return {"job_id": db.create_job("answer_check", f"答案校对（{len(ids)} 题）",
+                       {"set_id":set_id,"question_ids":ids})}
+
+    def api_decide_answer(self, question_pk: int, token: str, adopt: bool):
+        from answer_check import decide
+        if not isinstance(adopt, bool):
+            raise ValueError("请明确选择是否采用")
+        with DatabaseManager(self._database_path) as db:
+            return decide(db, int(question_pk), token, adopt)
+
     def __init__(self, database_path: str, parent=None) -> None:
         super().__init__(parent)
         self._database_path = database_path
@@ -40,11 +65,15 @@ class ReviewBridge(BridgeBase):
         return {"rows": rows, "total": total}
 
     def api_open(self, question_pk: int) -> dict:
+        from parent_passages import attach_context
         with DatabaseManager(self._database_path) as database:
-            row = database.get_imported_question(int(question_pk))
+            row = attach_context(database.conn, database.get_imported_question(int(question_pk)))
             if not row:
                 raise ValueError("not_found: 题目不存在")
             database.mark_question_viewed(int(question_pk))
+            check = database.conn.execute("SELECT result_json FROM answer_checks WHERE question_pk=?",
+                                         (int(question_pk),)).fetchone()
+            row["answerCheck"] = json.loads(check[0]) if check else None
         return row
 
     def api_save(self, question_pk: int, explanation_blocks: list[dict],

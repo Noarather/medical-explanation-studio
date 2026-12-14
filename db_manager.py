@@ -221,6 +221,8 @@ class DatabaseManager:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=5000")
         self._create_schema()
+        from mnemonic_library import ensure_schema
+        ensure_schema(self.conn)
 
     def _create_schema(self) -> None:
         self.conn.executescript(
@@ -339,6 +341,18 @@ class DatabaseManager:
             );
             CREATE INDEX IF NOT EXISTS idx_imported_questions_filter
                 ON imported_questions(set_id, review_status, pipeline_status, subject);
+            CREATE TABLE IF NOT EXISTS answer_checks (
+                question_pk INTEGER PRIMARY KEY REFERENCES imported_questions(id) ON DELETE CASCADE,
+                job_id TEXT NOT NULL, status TEXT NOT NULL, result_json TEXT NOT NULL,
+                checked_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+            CREATE INDEX IF NOT EXISTS idx_answer_checks_status ON answer_checks(status);
+            CREATE TABLE IF NOT EXISTS answer_revisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                question_pk INTEGER NOT NULL REFERENCES imported_questions(id) ON DELETE CASCADE,
+                previous_json TEXT NOT NULL, new_answer TEXT NOT NULL, check_json TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             CREATE TABLE IF NOT EXISTS review_actions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 question_pk INTEGER NOT NULL REFERENCES imported_questions(id) ON DELETE CASCADE,
@@ -463,6 +477,9 @@ class DatabaseManager:
             "CREATE INDEX IF NOT EXISTS idx_imported_questions_workflow "
             "ON imported_questions(set_id, retrieval_status, generation_status, review_status)"
         )
+        self.conn.execute("CREATE INDEX IF NOT EXISTS idx_question_subject ON imported_questions(subject)")
+        self.conn.execute("""CREATE INDEX IF NOT EXISTS idx_question_source ON imported_questions(
+            CASE WHEN json_valid(raw_json) THEN json_extract(raw_json,'$.questionSource') END)""")
         try:
             self.conn.executescript(
                 """
@@ -483,9 +500,9 @@ class DatabaseManager:
             )
         except sqlite3.OperationalError as exc:
             raise RuntimeError("当前 SQLite 未启用 FTS5，无法建立教材全文索引") from exc
-        self.conn.execute(
-            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '8')"
-        )
+        version = self.conn.execute("SELECT value FROM schema_meta WHERE key='schema_version'").fetchone()
+        if not version or version[0] != "8":
+            self.conn.execute("INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '8')")
         self.conn.commit()
         self._migrate_legacy_data()
         self._migrate_question_status_dimensions()
@@ -519,8 +536,6 @@ class DatabaseManager:
                     changed = True
         if changed:
             self.conn.commit()
-        self.conn.execute("INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '8')")
-        self.conn.commit()
 
     @staticmethod
     def _validation_failure(error_message: str) -> bool:
@@ -1275,6 +1290,17 @@ class DatabaseManager:
         if not library_ids or not query.strip():
             return []
         placeholders = ",".join("?" for _ in library_ids)
+        # Drive the join from FTS hits, not one MATCH per chunk in the book.
+        # The inclusive bounds are calculated in this statement's snapshot;
+        # retain the library predicate for interleaved files and rebuilt indexes.
+        bounds = ""
+        params = [query]
+        if len(library_ids) == 1:
+            bounds = """AND chunks_fts.rowid BETWEEN
+                (SELECT min(id) FROM chunks_v2 WHERE library_id=?)
+                AND (SELECT max(id) FROM chunks_v2 WHERE library_id=?)"""
+            params.extend([library_ids[0], library_ids[0]])
+        params.extend(library_ids)
         sql = f"""SELECT c.id, c.chunk_text, c.embedding, c.embedding_dim, c.metadata_json,
                    c.page_number AS pdf_page,
                    CASE WHEN l.calibration_json!='{{}}' THEN COALESCE(pm.printed_page, 0)
@@ -1282,15 +1308,14 @@ class DatabaseManager:
                    c.extraction_method, f.absolute_path AS source_path, f.relative_path AS source_file,
                    l.id AS library_id, l.name AS textbook, l.version AS textbook_version,
                    bm25(chunks_fts) AS bm25_score
-                   FROM chunks_fts JOIN chunks_v2 c ON c.id=chunks_fts.rowid
+                   FROM chunks_fts CROSS JOIN chunks_v2 c ON c.id=chunks_fts.rowid
                    JOIN textbook_files f ON f.id=c.file_id
                    JOIN libraries l ON l.id=c.library_id
                    LEFT JOIN library_page_map pm ON pm.library_id=c.library_id AND pm.pdf_page=c.page_number
-                   WHERE chunks_fts MATCH ? AND c.library_id IN ({placeholders})
+                   WHERE chunks_fts MATCH ? {bounds} AND c.library_id IN ({placeholders})
                      AND f.status IN ('ready', 'warning')
                      {"AND f.index_fingerprint=?" if index_fingerprint else ""}
                    ORDER BY bm25_score LIMIT ?"""
-        params = [query, *library_ids]
         if index_fingerprint:
             params.append(index_fingerprint)
         params.append(int(limit))
@@ -1307,6 +1332,46 @@ class DatabaseManager:
             }
             for row in rows
         ]
+
+    def dense_hits(self, book, ids):
+        if not ids:
+            return []
+        rows = self.conn.execute(f"""SELECT c.id,c.chunk_text,c.embedding,c.embedding_dim,c.metadata_json,
+                c.page_number AS pdf_page, CASE WHEN l.calibration_json!='{{}}' THEN COALESCE(pm.printed_page,0)
+                ELSE c.page_number-l.page_offset END AS textbook_page,
+                c.extraction_method,f.absolute_path AS source_path,f.relative_path AS source_file,
+                l.id AS library_id,l.name AS textbook,l.version AS textbook_version
+                FROM chunks_v2 c JOIN textbook_files f ON f.id=c.file_id JOIN libraries l ON l.id=c.library_id
+                LEFT JOIN library_page_map pm ON pm.library_id=l.id AND pm.pdf_page=c.page_number
+                WHERE l.active=1 AND l.id=? AND f.status IN ('ready','warning')
+                AND c.id IN ({','.join('?' for _ in ids)}) ORDER BY c.id""", (book,*ids))
+        return [dict(row, embedding=decode_embedding(row["embedding"], row["embedding_dim"])) for row in rows]
+
+    def complete_chunk_sentences(self, chunk_id, text, overlap):
+        """Recover cut sentence edges only from overlapping neighbours on this physical page."""
+        rows = self.conn.execute("""SELECT n.chunk_index-c.chunk_index,n.chunk_text
+            FROM chunks_v2 c JOIN chunks_v2 n ON n.file_id=c.file_id AND n.page_number=c.page_number
+            AND n.chunk_index BETWEEN c.chunk_index-1 AND c.chunk_index+1 WHERE c.id=?""",
+            (chunk_id,)).fetchall()
+        parts = dict(rows)
+        if parts.get(0) != text or not text or not overlap:
+            return text
+        # Only join proven overlap, never infer missing words from the next topic or page.
+        left, right = parts.get(-1, ''), parts.get(1, '')
+        def common(a, b):
+            return next((n for n in range(min(len(a),len(b),overlap), 7, -1) if a[-n:] == b[:n]), 0)
+        prefix, suffix = '', ''
+        n = common(left, text)
+        if n:
+            match = re.search(r'(?:[。！？；]|\n\n)([^。！？；]{0,220})\Z', left[:-n])
+            if match:
+                prefix = match[1]
+        n = common(text, right)
+        if n and text[-1] not in '。！？；':
+            match = re.match(r'[^。！？；]{0,220}[。！？；]', right[n:])
+            if match:
+                suffix = match[0]
+        return prefix + text + suffix
 
     def create_question_set(self, name: str, source_path: str, source_type: str, questions: list[dict]) -> str:
         set_id = str(uuid.uuid4())
@@ -1442,6 +1507,12 @@ class DatabaseManager:
         if pipeline_status:
             if pipeline_status == "exceptions":
                 clauses.append("(review_status NOT IN ('approved','rejected') AND (pipeline_status IN ('error','unmatched','no_library') OR (pipeline_status='generated' AND (retrieval_status!='matched' OR generation_status!='generated'))))")
+            elif pipeline_status in ("answer_doubt", "answer_changed", "answer_agree"):
+                statuses = {"answer_doubt": ("different", "uncertain"),
+                            "answer_changed": ("changed",), "answer_agree": ("agree", "kept")}[pipeline_status]
+                clauses.append("id IN (SELECT question_pk FROM answer_checks WHERE status IN (" +
+                               ",".join("?" for _ in statuses) + "))")
+                params.extend(statuses)
             elif pipeline_status == "matched_generation_error":
                 clauses.append("retrieval_status='matched' AND generation_status IN ('validation_error','provider_error')")
             else:
@@ -1457,7 +1528,7 @@ class DatabaseManager:
                 " OR EXISTS (SELECT 1 FROM json_each(json_extract(raw_json,'$.suggestedTags')) je WHERE je.value=?))")
             params.extend([tag, tag])
         if question_source:
-            clauses.append("json_extract(raw_json,'$.questionSource')=?")
+            clauses.append("(CASE WHEN json_valid(raw_json) THEN json_extract(raw_json,'$.questionSource') END)=?")
             params.append(question_source)
         if search:
             clauses.append("(external_id LIKE ? OR prompt_text LIKE ?)")
@@ -1477,6 +1548,7 @@ class DatabaseManager:
             f"""SELECT id, set_id, external_id, subject, question_type, prompt_text, pipeline_status,
                 retrieval_status, generation_status, match_confidence, review_status,
                 generation_mode, match_score, error_message, updated_at,
+                (SELECT status FROM answer_checks WHERE question_pk=imported_questions.id) AS answer_check,
                 COALESCE(json_extract(raw_json,'$.questionSource'),'') AS question_source,
                 COALESCE(json_extract(raw_json,'$.tags'),'[]') AS tags_json,
                 COALESCE(json_extract(raw_json,'$.suggestedTags'),'[]') AS suggested_tags_json,
@@ -1523,8 +1595,8 @@ class DatabaseManager:
 
     def all_question_sources(self) -> list[str]:
         rows = self.conn.execute(
-            "SELECT DISTINCT json_extract(raw_json,'$.questionSource') FROM imported_questions"
-            " WHERE COALESCE(json_extract(raw_json,'$.questionSource'),'')<>'' ORDER BY 1"
+            "SELECT DISTINCT CASE WHEN json_valid(raw_json) THEN json_extract(raw_json,'$.questionSource') END AS source"
+            " FROM imported_questions WHERE COALESCE(source,'')<>'' ORDER BY 1"
         ).fetchall()
         return [str(row[0]) for row in rows]
 
@@ -1563,6 +1635,8 @@ class DatabaseManager:
             params.extend(int(item) for item in question_ids)
         rows = self.conn.execute(
             f"""SELECT id, external_id, subject, prompt_text, raw_json,match_score,evidence_json,
+                       EXISTS(SELECT 1 FROM answer_checks WHERE question_pk=imported_questions.id
+                         AND status IN ('different','uncertain','changed','kept')) AS answer_doubt,
                        retrieval_status,generation_status,match_confidence
                 FROM imported_questions
                WHERE set_id=? AND pipeline_status IN ('queued', 'error'){id_filter} ORDER BY id""", params
@@ -1982,6 +2056,7 @@ class DatabaseManager:
         self, question_pk: int, status: str, mode: str, score: float,
         explanation: str, evidence: list[dict], error_message: str = "",
         package: Optional[dict] = None, *, write_tags: bool = True,
+        defer_tag_sync: bool = False,
     ) -> None:
         row = self.conn.execute(
             "SELECT set_id,subject,raw_json FROM imported_questions WHERE id=?", (question_pk,)
@@ -1990,6 +2065,8 @@ class DatabaseManager:
             raise ValueError("题目不存在")
         raw = json.loads(row["raw_json"])
         if package:
+            if status == "generated" and package.get("_selectedEvidence"):
+                evidence = package["_selectedEvidence"]
             from question_format_v2 import normalize_question_v2
             patch = {
                 "explanationBlocks": package.get("explanationBlocks", []),
@@ -1998,8 +2075,18 @@ class DatabaseManager:
                 "tags": package.get("tags", []),
                 "suggestedTags": package.get("suggestedTags", []),
                 "explanationMeta": package.get("explanationMeta", {}),
-                "extensions": package.get("extensions", raw.get("extensions", {})),
+                "extensions": {**(raw.get("extensions") if isinstance(raw.get("extensions"), dict) else {}),
+                               **(package.get("extensions") if isinstance(package.get("extensions"), dict) else {})},
             }
+            previous_extensions = raw.get('extensions') if isinstance(raw.get('extensions'), dict) else {}
+            previous_source = previous_extensions.get('sourceMnemonics')
+            previous_source = previous_source if isinstance(previous_source, dict) else {}
+            old_accepted = previous_source.get('accepted')
+            old_accepted = old_accepted if isinstance(old_accepted, list) else []
+            previous_cues = '\n'.join(str(row.get('cue') or '') for row in old_accepted if isinstance(row, dict))
+            old_cue = str(raw.get('mnemonic') or '')
+            if not old_cue or (previous_cues and old_cue == previous_cues):
+                patch['mnemonic'] = package.get('mnemonic', '')
             if not write_tags:
                 patch.pop("tags"); patch.pop("suggestedTags")
             raw.update(patch)
@@ -2036,9 +2123,12 @@ class DatabaseManager:
                  status == 'generated' and retrieval_status == 'matched',
                  status == 'generated' and retrieval_status == 'matched', question_pk),
             )
+            if status == "generated" and package and package.get("_answerCheck"):
+                from answer_check import store_generated_check
+                store_generated_check(self, question_pk, raw, package["_answerCheck"])
             from auto_review import approve_success
             approve_success(self, question_pk)
-        if package and write_tags:
+        if package and write_tags and not defer_tag_sync:
             self.sync_question_tags(row["set_id"], row["subject"])
 
     def set_question_extension(self, question_pk: int, key: str, value: object) -> None:
@@ -2222,7 +2312,7 @@ class DatabaseManager:
                 }
                 active_keys = {key for key, count in counts.items() if count >= 3} | protected_targets
                 for row, raw in items:
-                    original = json.dumps(raw, ensure_ascii=False, sort_keys=True)
+                    original = (raw.get("tags"), raw.get("suggestedTags"))
                     tags = []
                     candidates = []
                     combined = [*(raw.get("tags") or []), *(raw.get("suggestedTags") or [])]
@@ -2237,7 +2327,7 @@ class DatabaseManager:
                         elif len(candidates) < 3:
                             candidates.append(labels.get(key, str(label).strip()[:24]))
                     raw["tags"] = tags; raw["suggestedTags"] = [item for item in candidates if item not in tags]
-                    if json.dumps(raw, ensure_ascii=False, sort_keys=True) != original:
+                    if (raw["tags"], raw["suggestedTags"]) != original:
                         self.conn.execute("UPDATE imported_questions SET raw_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=?", (json.dumps(raw, ensure_ascii=False), row["id"])); changed += 1
                 live_keys = set(counts)
                 for key, count in counts.items():
@@ -2945,7 +3035,8 @@ class DatabaseManager:
 
     def recover_incomplete_jobs(self) -> None:
         self.conn.execute(
-            "UPDATE jobs SET status='queued', control='run', message='等待恢复' WHERE status IN ('running', 'paused')"
+            "UPDATE jobs SET status=CASE WHEN control='pause' THEN 'paused' ELSE 'queued' END, "
+            "message=CASE WHEN control='pause' THEN message ELSE '等待恢复' END WHERE status='running'"
         )
         self.conn.commit()
 
@@ -2974,7 +3065,8 @@ class DatabaseManager:
         if not row:raise ValueError("题目不存在")
         from question_format_v2 import normalize_question_v2
         raw=json.loads(row["raw_json"]);raw.update({key:package.get(key,raw.get(key)) for key in ("explanationBlocks","briefExplanation","knowledgePoints","tags","suggestedTags","explanationMeta")});raw=normalize_question_v2(raw)
-        with self.conn:self.conn.execute("UPDATE imported_questions SET raw_json=?,explanation=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",(json.dumps(raw,ensure_ascii=False),raw["explanation"],int(question_pk)))
+        local_evidence = package.get("_selectedEvidence")
+        with self.conn:self.conn.execute("UPDATE imported_questions SET raw_json=?,explanation=?,evidence_json=COALESCE(?,evidence_json),updated_at=CURRENT_TIMESTAMP WHERE id=?",(json.dumps(raw,ensure_ascii=False),raw["explanation"],json.dumps(local_evidence,ensure_ascii=False) if local_evidence else None,int(question_pk)))
         self.sync_question_tags(row["set_id"],row["subject"])
 
     def list_export_records(self, set_id: str = "", limit: int = 30) -> list[dict]:

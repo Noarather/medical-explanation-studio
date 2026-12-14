@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from "vue"
+import { onBeforeUnmount, onMounted, ref, watch } from "vue"
 import * as pdfjs from "pdfjs-dist"
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"
 import { invoke } from "../../lib/bridge"
@@ -9,7 +9,7 @@ pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 const props = defineProps<{ src: string; page: number; pageCount?: number }>()
 
 const canvasRef = ref<HTMLCanvasElement | null>(null)
-const currentPage = ref(1)
+const currentPage = ref(Math.max(1, props.page || 1))
 const zoom = ref(1.4)
 const loading = ref(false)
 const failed = ref(false)
@@ -18,6 +18,7 @@ const totalPages = ref(0)
 let document_: any = null
 let renderToken = 0
 let loadToken = 0
+let activeRender: ReturnType<import("pdfjs-dist").PDFPageProxy["render"]> | undefined
 
 function fileUrl(path: string): string {
   return "file:///" + encodeURI(path.replace(/\\/g, "/"))
@@ -41,10 +42,6 @@ async function loadDocument(src: string) {
     void next?.destroy().catch(() => {})
     return
   }
-  const previous = document_
-  document_ = null
-  ++renderToken // 使旧文档上的在途渲染失效，其取消错误不计为失败
-  await previous?.destroy().catch(() => {})
   document_ = next
   totalPages.value = next.numPages
 }
@@ -52,6 +49,8 @@ async function loadDocument(src: string) {
 async function render() {
   if (!document_ || !canvasRef.value) return
   const token = ++renderToken
+  activeRender?.cancel()
+  failed.value = false
   loading.value = true
   try {
     const page = await document_.getPage(Math.min(Math.max(1, currentPage.value), totalPages.value || 1))
@@ -60,33 +59,31 @@ async function render() {
     const canvas = canvasRef.value
     canvas.width = viewport.width
     canvas.height = viewport.height
-    await page.render({ canvasContext: canvas.getContext("2d")!, viewport }).promise
+    activeRender = page.render({ canvasContext: canvas.getContext("2d")!, viewport })
+    await activeRender!.promise
   } catch (error) {
     // 过期渲染的取消/文档销毁错误不算失败：新一次加载会渲染正确页面
-    if (token === renderToken) throw error
+    if (token === renderToken) failed.value = true
   } finally {
-    loading.value = false
+    if (token === renderToken) { loading.value = false; activeRender = undefined }
   }
 }
 
-watch(
-  () => [props.src, props.page],
-  async () => {
-    failed.value = false
-    currentPage.value = Math.max(1, props.page || 1)
+// Parent keys by file path; page and zoom changes reuse the open document.
+onMounted(async () => {
     try {
       await loadDocument(props.src)
       await render()
     } catch {
       failed.value = true
     }
-  },
-  { immediate: true },
-)
+})
+watch(() => props.page, page => { currentPage.value = Math.max(1, page || 1) })
 watch([currentPage, zoom], () => { void render() })
 
 onBeforeUnmount(() => {
   ++loadToken
+  activeRender?.cancel()
   ++renderToken // 使在途渲染的 reject 落入静默吞掉分支，避免卸载后 unhandled rejection
   const previous = document_
   document_ = null

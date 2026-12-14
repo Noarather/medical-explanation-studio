@@ -14,7 +14,6 @@ const openJobs = inject<() => void>("openJobs", () => {})
 
 onMounted(() => {
   dashboard.refresh().catch((error) => toast((error as BridgeError).message ?? String(error), "destructive"))
-  jobs.init().catch((error) => toast((error as BridgeError).message ?? String(error), "destructive"))
 })
 
 const needsSetup = computed(

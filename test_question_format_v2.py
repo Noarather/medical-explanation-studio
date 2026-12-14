@@ -104,8 +104,6 @@ E. 药物对机体的毒性
         web_schema = ROOT.parent / "schema"
         if not web_schema.exists():
             web_schema = ROOT.parent / "web-question-bank" / "schema"
-        if not web_schema.exists():
-            self.skipTest("Optional sibling web repository is not included in the standalone source release")
         for relative in (Path("medlearning-question-set-v2.schema.json"), Path("examples/v2-sample.json")):
             self.assertEqual((ROOT / "schema" / relative).read_bytes(), (web_schema / relative).read_bytes())
 
@@ -200,7 +198,7 @@ E. 药物对机体的毒性
         package = llm.generate_explanation_package("题目", [{"source_file": "外科学.pdf", "source_page": 251, "pdf_page": 270, "text": "证据", "score": .9}], ["胆石症检查"])
         self.assertEqual(package["tags"], ["胆石症检查"])
         self.assertEqual(package["suggestedTags"], ["新候选标签"])
-        self.assertEqual(package["knowledgePoints"], [])
+        self.assertEqual(package["knowledgePoints"], ["胆囊结石首选腹部超声"])
         self.assertTrue(package["briefExplanation"])
         self.assertEqual(package["explanationMeta"]["evidence"][0]["sourcePage"], 251)
 

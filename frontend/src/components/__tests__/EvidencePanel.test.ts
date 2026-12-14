@@ -20,6 +20,18 @@ const EVIDENCE = [
 describe("EvidencePanel", () => {
   beforeEach(() => { setActivePinia(createPinia()) })
 
+  it("展开同页文字不改变原页定位，旧数据保留已保存片段", async () => {
+    const store = useReviewStore()
+    store.detail = { evidence: [{ ...EVIDENCE[0], pageBlocks: ["同页起始", "同页结束"] }, EVIDENCE[1]] }
+    const wrapper = mount(EvidencePanel)
+    const summaries = wrapper.findAll("summary")
+    expect(summaries[0].text()).toContain("展开同页原文")
+    await summaries[0].trigger("click")
+    expect(wrapper.text()).toContain("同页结束")
+    expect(summaries[1].text()).toContain("已保存片段")
+    expect(store.selectedEvidenceIndex).toBe(0)
+  })
+
   it("渲染证据列表并默认选中第一条", async () => {
     const store = useReviewStore()
     store.detail = { evidence: EVIDENCE }
@@ -31,11 +43,28 @@ describe("EvidencePanel", () => {
     expect(store.selectedEvidenceIndex).toBe(0)
   })
 
-  it("印刷页缺失时显示课本前置页", () => {
+  it("印刷页缺失时只显示物理页，不猜测", () => {
     const store = useReviewStore()
     store.detail = { evidence: EVIDENCE }
     const wrapper = mount(EvidencePanel)
-    expect(wrapper.text()).toContain("课本前置页")
+    const citation = wrapper.findAll("[data-test=evidence-item]")[1]
+    expect(citation.text()).toContain("PDF 第 12 页")
+    expect(citation.text()).not.toContain("课本第")
+  })
+
+  it("同书候选各自显示短引与支持项，点击定位对应物理页", async () => {
+    const store = useReviewStore()
+    store.detail = { evidence: [EVIDENCE[0], {...EVIDENCE[0], source_page: 509, pdf_page: 548,
+      excerpt: "第二页的短引", supportedClues: ["选项 C"]}] }
+    const wrapper = mount(EvidencePanel)
+    const row = wrapper.findAll("[data-test=evidence-item]")[1]
+    expect(row.text()).toContain("课本第 509 页")
+    expect(row.text()).toContain("第二页的短引")
+    expect(row.text()).toContain("选项 C")
+    await row.trigger("click")
+    const { flushPromises } = await import("@vue/test-utils")
+    await flushPromises()
+    expect(wrapper.get("[data-test=pdf-viewer]").attributes("page")).toBe("548")
   })
 
   it("点击证据更新选中索引", async () => {

@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 
 from llm_client import ExplanationPackageError, LLMRequestError
+from answer_check import check_generated
 
 
 class FatalGenerationError(RuntimeError):
@@ -93,6 +94,34 @@ class GenerationRoute:
         }
 
 
+def simple_lookup(question):
+    raw = question.get("raw") or {}
+    stem = str(raw.get("question") or "")
+    return (raw.get("type") == "A1" and 3 <= len(stem) <= 80 and not raw.get("caseInfo")
+            and raw.get("difficulty") != "hard" and not question.get("answer_doubt")
+            and not re.search(r"不|除外|错误|剂量|计算|浓度|患者|病例|图|表|联合|配伍|分别|比较|鉴别|\d", stem))
+
+
+def rerank_budget(question, candidates, cap):
+    """Experiment: require both a strong lead and a clear drop at the cut."""
+    if cap <= 8 or not simple_lookup(question) or len(candidates) <= 8:
+        return cap
+    scores = [float(c.get("score") or 0) for c in candidates]
+    for k, minimum, gap in ((8, .82, .11), (12, .75, .08), (16, .68, .05)):
+        if k >= min(cap, len(scores)) or scores[0] < minimum:
+            continue
+        if scores[0] - scores[k] < gap or scores[k-1] - scores[k] < .002:
+            continue
+        strong_pages = {(c.get("source_path") or c.get("source_file"), c.get("pdf_page"))
+                        for c in candidates[:k] if c.get("pdf_page") and c["score"] - scores[k] >= .015}
+        if len(strong_pages) < 4:
+            continue
+        if {c.get("library_id") for c in candidates[:cap]} != {c.get("library_id") for c in candidates[:k]}:
+            continue
+        return k
+    return cap
+
+
 def route_generation(question: dict, retrieval: dict, settings: dict) -> GenerationRoute:
     """Choose a model locally; retrieval confidence is deliberately not a difficulty signal."""
     flash = str(settings.get("flash_model") or settings.get("model") or "deepseek-flash")
@@ -127,6 +156,14 @@ def route_generation(question: dict, retrieval: dict, settings: dict) -> Generat
     if not smart:
         thinking = bool(settings.get("default_thinking", False))
         return GenerationRoute(flash, thinking, score, ["smart_routing_off"], 6000 if thinking else 3200)
+    if settings.get("economy_routing") and simple_lookup(question) and reasons == ["textbook_reasoning"]:
+        chunks = retrieval.get("matched_chunks") or []
+        if len(chunks) == 1 and float(chunks[0].get("embedding_score", chunks[0].get("score", 0))) >= .75:
+            text = str(chunks[0].get("text") or "")
+            options = [str(opt) for opt in raw.get("options", [])]
+            correct = next((opt[2:].strip() for opt in options if opt[:1] == answer and opt[1:2] in (".","、","．")), "")
+            if len(correct) >= 3 and correct in text:
+                return GenerationRoute(flash, False, score, ["direct_option_match"], 3200, flash)
     if score >= 3 and allow_pro:
         return GenerationRoute(pro, True, score, reasons or ["complex"], 6000, flash)
     if score >= 1:
@@ -195,6 +232,7 @@ def generate_with_retry(
                     package = llm_client.generate_explanation_package(
                         question["prompt_text"], retrieval["matched_chunks"], question.get("official_tags", [])
                     )
+                check_generated(llm_client, question, package)
                 explanation = package["explanation"]
             else:
                 package = None
@@ -202,6 +240,8 @@ def generate_with_retry(
                     question["prompt_text"], retrieval["matched_chunks"]
                 )
         except LLMRequestError as exc:
+            if exc.billing_error:
+                raise FatalGenerationError(str(exc)) from exc
             if _is_pro_route(route) and exc.status_code in {400, 404, 422}:
                 route = GenerationRoute(
                     route.fallback_model, True, route.complexity_score,
@@ -267,6 +307,7 @@ def generate_general_with_retry(
         try:
             if hasattr(llm_client, "generate_fallback_package"):
                 package = llm_client.generate_fallback_package(question["prompt_text"])
+                check_generated(llm_client, question, package)
                 explanation = package["explanation"]
             else:
                 package = None
@@ -286,6 +327,7 @@ def generate_general_with_retry(
             return ExplanationResult(
                 question, {}, error=str(exc), error_kind="validation",
                 error_code=_package_error_code(exc), attempts=attempt + 1,
+                generation_trace=list(getattr(exc, "request_meta", {}).get("requests") or []),
             )
         except Exception as exc:
             return ExplanationResult(

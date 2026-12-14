@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 
-VERSION = "2.2.8"
+VERSION = "2.2.23"
 
 
 def build_info():

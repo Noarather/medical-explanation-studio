@@ -23,17 +23,6 @@ def test_snapshot_includes_current_new_sources_excludes_data_and_detects_changes
         snapshot(root, output)
 
 
-def test_snapshot_preserves_public_license_and_standalone_schema(tmp_path):
-    root, output = tmp_path / "source", tmp_path / "release"
-    root.mkdir(); output.mkdir()
-    for name in ("LICENSE", "NOTICE"):
-        (root / name).write_text("Synthetic license fixture", encoding="utf-8")
-    (root / "schema").mkdir()
-    (root / "schema/example.json").write_text("{}", encoding="utf-8")
-    manifest = snapshot(root, output)
-    assert {"LICENSE", "NOTICE", "schema/example.json"} <= manifest.keys()
-
-
 def test_backup_retains_wal_content_does_not_overwrite_or_migrate(tmp_path):
     source, target = tmp_path / "source.db", tmp_path / "backup.db"
     db = sqlite3.connect(source)

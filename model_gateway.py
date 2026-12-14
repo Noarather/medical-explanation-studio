@@ -50,6 +50,7 @@ def complete_native(*, protocol, base_url, api_key, model, system, prompt, tempe
                 finish = "length" if data.get("stop_reason") == "max_tokens" else data.get("stop_reason", "stop")
                 inputs, outputs = usage.get("input_tokens", 0), usage.get("output_tokens", 0)
                 cached, thoughts = usage.get("cache_read_input_tokens", 0), 0
+                inputs = int(inputs or 0) + int(cached or 0) + int(usage.get("cache_creation_input_tokens") or 0)
             else:
                 candidate = (data.get("candidates") or [{}])[0]
                 text = "\n".join(x.get("text", "") for x in (candidate.get("content") or {}).get("parts", []) if not x.get("thought"))

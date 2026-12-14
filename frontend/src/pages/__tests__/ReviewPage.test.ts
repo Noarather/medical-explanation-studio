@@ -55,6 +55,47 @@ describe("ReviewPage 未保存修改守卫", () => {
     })
   })
 
+  it("校对先预览，取消不发起收费任务；存疑时不提供采用", async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    const store = useReviewStore()
+    store.currentId = 1
+    store.detail = {...DETAIL, set_id:"s", answerCheck:{status:"uncertain",reason:"缺图"}}
+    await flushPromises()
+    expect(wrapper.text()).toContain("缺图")
+    expect(wrapper.text()).not.toContain("采用 ")
+    const confirm = vi.fn(() => false)
+    vi.stubGlobal("confirm", confirm)
+    invokeMock.mockClear()
+    invokeMock.mockResolvedValueOnce({count:1,skipped:0,token:"plan"})
+    await wrapper.findAll("button").find(b => b.text() === "重新校对")!.trigger("click")
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(invokeMock).toHaveBeenCalledTimes(1)
+    expect(invokeMock).toHaveBeenCalledWith("review","check_answers",{set_id:"s",question_ids:[1],single:true})
+    vi.unstubAllGlobals()
+  })
+
+  it("只有确认才能更正，操作绑定当前校对记录", async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    const store = useReviewStore()
+    store.currentId = 1
+    store.detail = {...DETAIL, set_id:"s", answerCheck:{status:"different",reason:"区别",original:"A",suggested:"B",token:"check"}}
+    await flushPromises()
+    const button = wrapper.findAll("button").find(b => b.text() === "采用 B")!
+    const confirm = vi.fn(() => false)
+    vi.stubGlobal("confirm", confirm)
+    invokeMock.mockClear()
+    await button.trigger("click")
+    expect(invokeMock).not.toHaveBeenCalled()
+    confirm.mockReturnValue(true)
+    await button.trigger("click")
+    await flushPromises()
+    expect(invokeMock).toHaveBeenCalledWith("review","decide_answer",{question_pk:1,token:"check",adopt:true})
+    vi.unstubAllGlobals()
+  })
+
   it("有未保存修改时触发搜索：先 confirm，保存后再发起新的 list", async () => {
     const confirmSpy = vi.fn(() => true)
     vi.stubGlobal("confirm", confirmSpy)

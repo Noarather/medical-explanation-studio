@@ -32,7 +32,7 @@ export const useTagsStore = defineStore("tags", {
   actions: {
     async init() {
       const options = await invoke<{ sets: { id: string; name: string; question_count: number }[] }>(
-        "questions", "filters")
+        "imports", "list_sets")
       this.sets = options.sets
       if (!this.sets.length) return
       this.setId = this.sets[0].id

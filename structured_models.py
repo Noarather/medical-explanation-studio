@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from typing import Literal
+from functools import lru_cache
+import json
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -26,6 +28,15 @@ class EvidenceContext(StrictModel):
     contextSummary: str = Field(default="", max_length=500)
     excerpt: str | None = None
     highlights: list[str] | None = None
+    supportsOptions: list[str] = Field(default_factory=list)
+    supportPoint: str = Field(default="", max_length=80)
+
+
+class MnemonicSelection(StrictModel):
+    entryId: str = Field(default="", max_length=100)
+    reason: str = Field(default="", max_length=500)
+    application: str = Field(default="", max_length=600)
+    basisQuote: str = Field(default="", max_length=300)
 
 
 class ExplanationPackageResponse(StrictModel):
@@ -36,6 +47,64 @@ class ExplanationPackageResponse(StrictModel):
     knowledgePoints: list[str] = Field(default_factory=list, max_length=3)
     evidenceContext: EvidenceContext | None = None
     evidenceExcerpts: list[EvidenceContext] | None = None
+    mnemonicSelections: list[MnemonicSelection] = Field(default_factory=list, max_length=2)
+
+
+class ShortLesson(StrictModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, str_min_length=1)
+    verdict: str = Field(max_length=26)
+    core: str
+    basis: str
+    contrast: tuple[str, str]
+    briefExplanation: str = Field(max_length=200)
+    tags: list[str] = Field(min_length=1, max_length=3)
+    knowledgePoints: list[str] = Field(min_length=1, max_length=2)
+
+
+class ShortCitation(StrictModel):
+    evidenceId: str
+    excerpt: str = Field(min_length=4, max_length=200)
+    supportsOptions: list[str] = Field(default_factory=list)
+    supportPoint: str = Field(default="", max_length=80)
+    highlights: list[str] = Field(default_factory=list)
+
+
+class BookLesson(ShortLesson):
+    evidenceExcerpts: list[ShortCitation] = Field(min_length=1, max_length=4)
+
+
+class BookLessonWithCue(BookLesson):
+    mnemonicSelections: list[MnemonicSelection] = Field(default_factory=list, max_length=2)
+
+
+class ShortLessonWithCue(ShortLesson):
+    mnemonicSelections: list[MnemonicSelection] = Field(default_factory=list, max_length=2)
+
+
+def unpack_lesson(value, model):
+    """Accept historical providers, but validate either response contract in full."""
+    if "explanationBlocks" in value:
+        return ExplanationPackageResponse.model_validate(value).model_dump(exclude_none=True)
+    lesson = model.model_validate(value)
+    data = lesson.model_dump(exclude_none=True)
+    general = not issubclass(model, BookLesson)
+    core, basis = data.pop("core"), data.pop("basis")
+    row = list(data.pop("contrast"))
+    blocks = [] if general else [dict(section="analysis", type="paragraph", title="核心解析", text=core)]
+    blocks.append(dict(section="answerBasis", type="paragraph",
+                       title="答案与理解（知识补充）" if general else "选项辨析",
+                       text=core + "\n" + basis if general else basis))
+    blocks.append(dict(section="pitfalls", type="table", title="记忆抓手",
+                       columns=["易混点", "关键区别"], rows=[row]))
+    verdict = data.pop("verdict")
+    result = ExplanationPackageResponse.model_validate(dict(data, explanationBlocks=blocks))
+    return {**result.model_dump(exclude_none=True), "_verdict": verdict}
+
+
+class AnswerPrediction(StrictModel):
+    answer: str = Field(max_length=26)
+    uncertain: bool
+    reason: str = Field(min_length=1, max_length=240)
 
 
 class TagItem(StrictModel):
@@ -117,3 +186,21 @@ def instructor_schema(model: type[BaseModel]) -> dict:
         return dict(getattr(adapter, "openai_schema"))
     except Exception:
         return model.model_json_schema()
+
+
+@lru_cache(maxsize=32)
+def prompt_schema(model: type[BaseModel]) -> str:
+    return json.dumps(instructor_schema(model), ensure_ascii=False, separators=(',', ':'))
+
+
+@lru_cache(maxsize=32)
+def generation_schema(model: type[BaseModel]) -> str:
+    """Omit generated display titles, never a property named title or a validation rule."""
+    def strip(node):
+        if isinstance(node, list):
+            return [strip(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        return {k: strip(v) for k, v in node.items()
+                if not (k == 'title' and isinstance(v, str))}
+    return json.dumps(strip(json.loads(prompt_schema(model))), ensure_ascii=False, separators=(',', ':'))

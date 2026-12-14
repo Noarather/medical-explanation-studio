@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import MnemonicLibraryPanel from './MnemonicLibraryPanel.vue'
 import { computed, inject, onMounted, reactive, ref, watch } from "vue"
 import { PhX } from "@phosphor-icons/vue"
 import { useSettingsStore } from "../stores/settings"
@@ -16,6 +17,7 @@ interface FieldDef { key: string; label: string; type: FieldType }
 
 const GROUPS: { id: string; label: string; fields: FieldDef[] }[] = [
   { id: "api", label: "模型服务 / API", fields: [] },
+  { id: "mnemonics", label: "私人口诀", fields: [] },
   { id: "advanced", label: "高级自定义", fields: [
     {key:"llm_temperature",label:"温度",type:"number"},
     {key:"llm_output_limit",label:"输出 token 上限（0 = 任务默认）",type:"number"},
@@ -40,6 +42,11 @@ const GROUPS: { id: string; label: string; fields: FieldDef[] }[] = [
       { key: "rerank_enabled", label: "启用 Rerank", type: "checkbox" },
       { key: "rerank_model", label: "Rerank 模型", type: "text" },
       { key: "rerank_candidate_count", label: "Rerank 候选数", type: "number" },
+      { key: "rerank_dynamic", label: "动态重排候选（实验）", type: "checkbox" },
+      { key: "request_cache", label: "跨任务复用向量和重排分数", type: "checkbox" },
+      { key: "dense_books", label: "全书向量补充召回（实验）", type: "checkbox" },
+      { key: "resolve_conflicts", label: "评分冲突时检查后续候选（实验）", type: "checkbox" },
+      { key: "parent_child", label: "短片段重排、完整段落解析（实验）", type: "checkbox" },
       { key: "rerank_timeout_seconds", label: "Rerank 超时(秒)", type: "number" },
       { key: "batch_process_size", label: "批处理大小", type: "number" },
     ],
@@ -51,6 +58,9 @@ const GROUPS: { id: string; label: string; fields: FieldDef[] }[] = [
       { key: "generation_concurrency", label: "生成并发", type: "number" },
       { key: "generation_adaptive_concurrency", label: "自适应并发", type: "checkbox" },
       { key: "generation_smart_routing", label: "智能路由", type: "checkbox" },
+      { key: "generation_compact_output", label: "精简输出结构并同步校对", type: "checkbox" },
+      { key: "generation_verify_conflicts", label: "答案冲突时独立复核", type: "checkbox" },
+      { key: "generation_economy_routing", label: "简单题减少思考（实验）", type: "checkbox" },
       { key: "generation_hard_use_pro", label: "难题使用备用模型", type: "checkbox" },
       { key: "generation_force_flash", label: "仅使用主模型", type: "checkbox" },
       { key: "generation_pro_concurrency", label: "备用模型并发", type: "number" },
@@ -198,7 +208,7 @@ const inputClass =
         </button>
       </div>
 
-      <div class="flex shrink-0 gap-1 border-b border-border px-4 pt-2">
+      <div class="flex shrink-0 gap-1 overflow-x-auto border-b border-border px-4 pt-2">
         <button
           v-for="group in GROUPS"
           :key="group.id"
@@ -281,6 +291,7 @@ const inputClass =
           </div>
         </div>
 
+        <MnemonicLibraryPanel v-else-if="activeTab === 'mnemonics'" />
         <div v-else class="space-y-4">
           <template v-for="group in GROUPS" :key="group.id">
             <template v-if="activeTab === group.id">

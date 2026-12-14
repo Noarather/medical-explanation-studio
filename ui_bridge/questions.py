@@ -19,28 +19,35 @@ class QuestionsBridge(BridgeBase):
         record = database.conn.execute("SELECT name FROM question_sets WHERE id=?", (set_id,)).fetchone()
         if not record:
             raise ValueError("not_found: 请先选择一个导入批次")
-        rows = database.conn.execute("SELECT * FROM imported_questions WHERE set_id=? ORDER BY id", (set_id,)).fetchall()
+        # Existing generated explanations are common and their JSON can include
+        # full citations and traces. Only read it for legacy or empty results.
+        whitespace = " \t\n\r\v\f\x1c\x1d\x1e\x1f\x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000" + "".join(map(chr,range(0x2000,0x200b)))
+        rows = database.conn.execute("""SELECT id,updated_at,pipeline_status,review_status,
+            CASE WHEN trim(coalesce(explanation,''),?) != ''
+            THEN NULL ELSE coalesce(raw_json,'{}') END AS legacy
+            FROM imported_questions WHERE set_id=? ORDER BY id""", (whitespace,set_id))
         ids = []
         previous = 0
         reviewed = 0
         snapshot = []
         for row in rows:
-            raw = json.loads(row["raw_json"] or "{}")
-            has_explanation = bool(str(row["explanation"] or "").strip() or raw.get("explanation")
-                                   or raw.get("explanationBlocks") or raw.get("briefExplanation"))
+            has_explanation = row["legacy"] is None
+            if not has_explanation:
+                raw = json.loads(row["legacy"] or "{}")
+                has_explanation = bool(raw.get("explanation") or raw.get("explanationBlocks") or raw.get("briefExplanation"))
             previous += int(has_explanation)
             reviewed += int(row["review_status"] != "pending")
             ids.append(row["id"])
             snapshot.append((row["id"], row["updated_at"], row["pipeline_status"],
                              row["review_status"], has_explanation))
         active = False
-        batch_ids = {r["id"] for r in rows}
+        batch_ids = set(ids)
         for job in database.conn.execute("SELECT payload_json FROM jobs WHERE job_type IN ('generate','general','general_batch') AND status IN ('queued','running','paused')"):
             payload = json.loads(job[0])
             if payload.get("set_id") == set_id or payload.get("question_pk") in batch_ids:
                 active = True
         token = hashlib.sha256(json.dumps([set_id, snapshot], ensure_ascii=False).encode()).hexdigest()
-        return {"set_id": set_id, "name": record["name"], "total": len(rows), "count": len(ids),
+        return {"set_id": set_id, "name": record["name"], "total": len(ids), "count": len(ids),
                 "skipped": 0, "previous": previous, "reviewed": reviewed,
                 "active": active, "token": token, "ids": ids}
 
@@ -107,8 +114,9 @@ class QuestionsBridge(BridgeBase):
             }
 
     def api_detail(self, question_pk: int) -> dict:
+        from parent_passages import attach_context
         with DatabaseManager(self._database_path) as database:
-            row = database.get_imported_question(int(question_pk))
+            row = attach_context(database.conn, database.get_imported_question(int(question_pk)))
         if not row:
             raise ValueError("not_found: 题目不存在")
         return row

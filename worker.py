@@ -17,6 +17,29 @@ from services import (
 )
 
 
+def usage_summary(result):
+    perf = result.get("performance") or {}
+    n = perf.get("traced_questions", 0)
+    if not n:
+        return ""
+    inputs, outputs = perf["prompt_tokens"], perf["completion_tokens"]
+    cached = perf["cached_prompt_tokens"]
+    text = (f"；生成用量（{n} 题有记录）：输入 {inputs:,} / 输出 {outputs:,} Token"
+            f"（题均 {inputs/n:.0f} / {outputs/n:.0f}），输入缓存 {cached:,}"
+            f"（{cached/max(inputs,1):.1%}），思考 {perf['reasoning_tokens']:,}，"
+            f"其中精简重生成 {perf['repair_tokens']:,}")
+    if "embedding_ms" in perf:
+        text += (f"；向量 {perf['embedding_ms']/1000:.1f}s，检索含重排 {perf['retrieval_ms']/1000:.1f}s"
+                 f"；复用向量 {perf['vector_reuses']} 次、检索 {perf['retrieval_reuses']} 次"
+                 f"；重排缓存命中 {perf.get('rerank_reuses', 0)} 次，评分冲突 {perf.get('gate_conflicts', 0)} 题"
+                 f"；另计重排 {result.get('rerankTokens', 0):,} Token")
+    if perf.get("parent_chars"):
+        text += f"；重排候选正文 {perf['parent_chars']:,} → {perf['child_chars']:,} 字符（不含缓存）"
+    if perf.get("answer_flags"):
+        text += (f"；答案待核对 {perf['answer_flags']} 题，独立复核另计 {perf['verification_tokens']:,} Token")
+    return text
+
+
 def _embedding(config: dict) -> EmbeddingClient:
     section = config["dashscope"]
     return EmbeddingClient(
@@ -41,7 +64,10 @@ def run_job(job_id: str) -> int:
         database.add_job_event(job_id, "任务开始")
         try:
             completion_message = "已完成"
-            if job["job_type"] == "calibrate":
+            if job["job_type"] == "answer_check":
+                from answer_check import run_checks
+                completion_message = run_checks(database, _llm(config), job, control)
+            elif job["job_type"] == "calibrate":
                 from page_calibration import calibrate_libraries
                 result = calibrate_libraries(database, config, job["payload"]["library_ids"], control)
                 completion_message = f"校准 {result['total']} 本，异常 {result['failed']} 本，{result['tokens']} tokens"
@@ -88,6 +114,7 @@ def run_job(job_id: str) -> int:
                         f"P50/P95 {perf.get('p50_ms', 0)}/{perf.get('p95_ms', 0)} ms，"
                         f"结构失败率 {float(perf.get('structured_failure_rate', 0)) * 100:.1f}%"
                     )
+                completion_message += usage_summary(result)
             elif job["job_type"] == "general":
                 control.progress(0, 1, "生成通识解析")
                 GenerationService(database, config, None, _llm(config)).generate_general(
@@ -102,6 +129,7 @@ def run_job(job_id: str) -> int:
                     f"通识生成 {result['generated']}，失败 {result['failed']}，"
                     f"峰值并发 {result['peak_concurrency']}"
                 )
+                completion_message += usage_summary(result)
             elif job["job_type"] == "tag_backfill":
                 result = TagBackfillService(database, _llm(config)).run(
                     job["payload"]["set_id"], control,
@@ -132,7 +160,7 @@ def run_job(job_id: str) -> int:
                 completion_message=f"v2 升级 {result['updated']}，跳过 {result['skipped']}，失败 {result['failed']}"
             else:
                 raise ValueError(f"未知任务类型：{job['job_type']}")
-            if job["job_type"] != "scan":
+            if job["job_type"] not in ("scan", "answer_check"):
                 from auto_review import run as auto_review
                 scope = job["payload"].get("set_id", "")
                 if job["payload"].get("question_pk"):
@@ -165,6 +193,12 @@ def run_job(job_id: str) -> int:
             database.add_job_event(job_id, "任务取消", "warning")
             return 0
         except Exception as exc:
+            from provider_errors import BILLING_MESSAGE, is_billing_error
+            if is_billing_error(exc):
+                database.set_job_control(job_id, "pause")
+                database.update_job(job_id, status="paused", message=BILLING_MESSAGE, error=str(exc))
+                database.add_job_event(job_id, BILLING_MESSAGE + "\n" + str(exc), "warning")
+                return 0
             database.update_job(job_id, status="failed", message="执行失败", error=str(exc))
             database.add_job_event(job_id, str(exc), "error")
             return 1

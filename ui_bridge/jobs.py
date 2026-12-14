@@ -35,6 +35,9 @@ class JobRunner(QObject):
     def __init__(self, database_path: str, parent=None) -> None:
         super().__init__(parent)
         self._database_path = database_path
+        self._database = None
+        self._last_jobs = None
+        self._data_version = None
         self.process = QProcess(self)
         self.process.finished.connect(self._on_finished)
         self._timer = QTimer(self)
@@ -42,8 +45,8 @@ class JobRunner(QObject):
         self._timer.timeout.connect(self.tick)
 
     def start(self) -> None:
-        with DatabaseManager(self._database_path) as database:
-            database.recover_incomplete_jobs()
+        self._database = DatabaseManager(self._database_path)
+        self._database.recover_incomplete_jobs()
         self._timer.start()
         self.tick()
 
@@ -52,13 +55,20 @@ class JobRunner(QObject):
         if self.process.state() != QProcess.NotRunning:
             self.process.kill()
             self.process.waitForFinished(2000)
+        if self._database is not None:
+            self._database.close()
+            self._database = None
 
     def tick(self) -> None:
-        self._emit_snapshot()
+        if self._database is None:
+            return
+        version = self._database.conn.execute("PRAGMA data_version").fetchone()[0]
+        if version != self._data_version:
+            self._emit_snapshot()
+            self._data_version = version
         if self.process.state() != QProcess.NotRunning:
             return
-        with DatabaseManager(self._database_path) as database:
-            job = database.next_queued_job()
+        job = self._database.next_queued_job()
         if not job:
             return
         if getattr(sys, "frozen", False):
@@ -72,9 +82,11 @@ class JobRunner(QObject):
         self.tick()
 
     def _emit_snapshot(self) -> None:
-        with DatabaseManager(self._database_path) as database:
-            jobs = database.list_jobs()
-        self.jobs_changed.emit(json.dumps({"jobs": jobs}, ensure_ascii=False, default=str))
+        if self._database is not None:
+            jobs = self._database.list_jobs()
+            if jobs != self._last_jobs:
+                self._last_jobs = jobs
+                self.jobs_changed.emit(json.dumps({"jobs": jobs}, ensure_ascii=False, default=str))
 
 
 class JobsBridge(BridgeBase):
@@ -119,7 +131,7 @@ class JobsBridge(BridgeBase):
                 raise ValueError(f"bad_state: 任务已终态（{job['status']}）")
             database.set_job_control(str(job_id), control)
             if action == "resume":
-                database.update_job(str(job_id), status="queued", message="等待恢复")
+                database.update_job(str(job_id), status="queued", message="等待恢复（保留已完成结果）", error="")
         self._runner.tick()
         return {"job_id": job_id, "action": action}
 

@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { useReviewStore } from "../../stores/review"
-import PdfViewer from "./PdfViewer.vue"
+import { defineAsyncComponent } from "vue"
+import EvidenceContext from "../EvidenceContext.vue"
+const PdfViewer = defineAsyncComponent(async () => (await import("./PdfViewer.vue")).default)
 
 const store = useReviewStore()
 
 function pageLabel(item: Record<string, any>): string {
   const page = item.source_page ?? item.sourcePage
-  return page ? `课本第 ${page} 页` : "课本前置页"
+  return page ? `课本第 ${page} 页` : ""
 }
 </script>
 
@@ -16,9 +18,10 @@ function pageLabel(item: Record<string, any>): string {
       教材证据（{{ store.evidence.length }} 条）
     </div>
     <div class="max-h-72 overflow-y-auto">
+      <div v-for="(item, index) in store.evidence" :key="index">
       <button
-        v-for="(item, index) in store.evidence" :key="index"
         data-test="evidence-item"
+        :aria-pressed="index === store.selectedEvidenceIndex"
         class="block w-full border-b border-border px-3 py-2 text-left text-sm hover:bg-muted"
         :class="index === store.selectedEvidenceIndex ? 'bg-primary-soft border-l-2 border-l-primary' : ''"
         @click="store.selectedEvidenceIndex = index"
@@ -30,11 +33,16 @@ function pageLabel(item: Record<string, any>): string {
           </span>
         </div>
         <div class="text-xs text-foreground-secondary">
-          {{ item.textbook_version || item.version || "" }} · {{ pageLabel(item) }}
-          <template v-if="item.pdf_page || item.pdfPage"> · PDF 第 {{ item.pdf_page ?? item.pdfPage }} 页</template>
+          {{ [item.textbook_version || item.version, pageLabel(item),
+            (item.pdf_page || item.pdfPage) ? `PDF 第 ${item.pdf_page || item.pdfPage} 页` : "页码未确认"].filter(Boolean).join(" · ") }}
         </div>
         <p class="mt-1 line-clamp-3 text-xs">{{ item.excerpt || item.text || item.quote }}</p>
+        <p v-if="item.supportedClues?.length" class="mt-1 text-xs text-foreground-secondary">
+          支持判断：{{ item.supportedClues.join("、") }}
+        </p>
       </button>
+      <EvidenceContext :item="item" class="px-3" />
+      </div>
       <div v-if="!store.evidence.length" class="p-4 text-center text-sm text-foreground-secondary">
         没有教材证据。
       </div>
@@ -53,6 +61,7 @@ function pageLabel(item: Record<string, any>): string {
         </div>
       </details>
       <PdfViewer
+        :key="store.selectedEvidence?.source_path"
         v-if="store.selectedEvidence?.source_path"
         :src="store.selectedEvidence.source_path"
         :page="store.selectedEvidence.pdf_page ?? store.selectedEvidence.pdfPage ?? 1"

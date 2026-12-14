@@ -33,6 +33,9 @@ def questions(count: int) -> list[dict]:
 
 
 class FakeDatabase:
+    def complete_chunk_sentences(self, chunk_id, text, overlap):
+        return text
+
     def __init__(self, rows: list[dict]):
         self.rows = rows
         self.owner = threading.get_ident()

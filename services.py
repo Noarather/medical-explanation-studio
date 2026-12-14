@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections import OrderedDict
 from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from datetime import datetime
@@ -29,13 +30,15 @@ from memory_guard import MemoryGuard
 from pdf_parser import PDFParser
 from generation_executor import (
     AdaptiveConcurrencyController, ExplanationResult, FatalGenerationError,
-    generate_general_with_retry, generate_with_retry, route_generation,
+    generate_general_with_retry, generate_with_retry, route_generation, rerank_budget,
 )
-from llm_client import select_best_evidence
+from llm_client import evidence_page_key, select_best_evidence
 from question_format_v2 import make_envelope, normalize_question_v2, normalize_tags, write_xlsx_v2
 from app_paths import backup_dir
 from index_profile import build_index_profile, index_fingerprint, retrieval_compatible
-from reranker_client import DashScopeReranker
+from reranker_client import DashScopeReranker, RerankResult
+from rag_runtime import DenseBooks, RequestCache, alternative_index, digest
+from parent_passages import rank_documents, page_context, with_heading
 from retrieval_quality import hybrid_score
 
 
@@ -140,10 +143,12 @@ def retrieval_queries(question: dict) -> list[tuple[str, str]]:
 def classify_evidence_grade(question: dict, result: dict, threshold: float) -> str:
     if not result.get("matched_chunks") or float(result.get("top_score") or 0) < threshold:
         return "C"
-    scores = [float(item.get("score") or 0) for item in result.get("matched_chunks") or []]
+    pages = result["matched_chunks"]
+    scores = [float(item.get("score") or 0) for item in pages]
     strong = bool(scores) and (
         scores[0] >= max(0.70, threshold + 0.10)
-        or sum(score >= max(0.65, threshold + 0.05) for score in scores) >= 2
+        or len({(row.get("textbook") or row.get("source_file"), row.get("textbook_version"))
+                for row, score in zip(pages, scores) if score >= max(0.65, threshold + 0.05)}) >= 2
     )
     prompt = str(question.get("prompt_text") or "")
     terms = {
@@ -454,6 +459,7 @@ class RetrievalService:
     def __init__(self, database: DatabaseManager, config: dict):
         self.database = database
         self.config = config
+        self.dense = DenseBooks()
 
     def retrieve(
         self, subject: str, query_text: str, query_embedding: list[float],
@@ -480,6 +486,13 @@ class RetrievalService:
                 subject, query, bm25_limit,
                 library_ids=selected if library_ids is not None else None,
             )
+        if settings.get("dense_books") and selected:
+            merged = {item["id"]: item for item in candidates}
+            for book in selected:
+                hits = self.dense.top(self.database.conn, book, query_embedding, min(40, bm25_limit))
+                for item in self.database.dense_hits(book, hits):
+                    merged.setdefault(item["id"], item)
+            candidates = list(merged.values())
         candidates = [item for item in candidates if item.get("embedding") is not None]
         if not candidates:
             return {"matched_chunks": [], "top_score": 0.0, "confidence": "low", "is_matched": False}
@@ -572,6 +585,59 @@ class RetrievalService:
         }
 
 
+def _record_usage(perf, outcome):
+    audit = (outcome.package or {}).get("_answerCheck")
+    if audit:
+        perf["answer_flags"] += 1
+        perf["verification_tokens"] += audit.get("tokens", 0)
+    meta = (outcome.package or {}).get("explanationMeta") or {}
+    traces = [t for t in (meta.get("generationTrace") or outcome.generation_trace or []) if isinstance(t, dict)]
+    if not traces:
+        return
+    perf["latencies_ms"].append(sum(max(0, int(t.get("elapsedMs") or 0)) for t in traces))
+    for t in traces:
+        inputs = max(0, int(t.get("promptTokens") or 0))
+        outputs = max(0, int(t.get("completionTokens") or 0))
+        perf["prompt_tokens"] += inputs
+        perf["completion_tokens"] += outputs
+        perf["reasoning_tokens"] += max(0, int(t.get("reasoningTokens") or 0))
+        perf["cached_prompt_tokens"] += min(inputs, max(0, int(t.get("cachedPromptTokens") or 0)))
+        perf["cache_hits"] += t.get("cacheStatus") == "hit"
+        perf["cache_misses"] += t.get("cacheStatus") == "miss"
+        if t.get("compactRegeneration"):
+            perf["repair_tokens"] += inputs + outputs
+    perf["traced_questions"] += 1
+
+
+def _performance():
+    return dict(latencies_ms=[], prompt_tokens=0, completion_tokens=0, reasoning_tokens=0,
+                cache_hits=0, cache_misses=0, cached_prompt_tokens=0, repair_tokens=0,
+                traced_questions=0, error_codes={}, answer_flags=0, verification_tokens=0)
+
+
+class _BatchTags:
+    """Only defer catalog aggregation. Question and approval commits stay immediate."""
+    def __init__(self, database, set_id):
+        self.database, self.set_id = database, set_id
+        self.dirty = {}
+
+    def save(self, question, *args, write_tags, **kwargs):
+        deferred = write_tags and isinstance(self.database, DatabaseManager)
+        if deferred:
+            kwargs["defer_tag_sync"] = True
+        self.database.save_generated_result(question["id"], *args, write_tags=write_tags, **kwargs)
+        if deferred:
+            subject = question["subject"]
+            self.dirty[subject] = self.dirty.get(subject, 0) + 1
+            if self.dirty[subject] >= 100:
+                self.flush()
+
+    def flush(self):
+        for subject in list(self.dirty):
+            self.database.sync_question_tags(self.set_id, subject)
+            del self.dirty[subject]
+
+
 class GenerationService:
     def __init__(self, database: DatabaseManager, config: dict, embedding_client, llm_client, reranker=None):
         self.database = database
@@ -579,6 +645,7 @@ class GenerationService:
         self.embedding_client = embedding_client
         self.llm_client = llm_client
         self.retrieval = RetrievalService(database, config)
+        self.requests_cache = RequestCache(database, config, embedding_client)
         rerank_settings = config.get("retrieval", {}).get("rerank", {})
         self.reranker = reranker or DashScopeReranker(
             config.get("dashscope", {}).get("api_key", ""),
@@ -604,6 +671,8 @@ class GenerationService:
                 by_id[key] = dict(item)
         candidates = sorted(by_id.values(), key=lambda item: float(item.get("score") or 0), reverse=True)
         limit = max(1, int(rerank.get("candidate_count", 20)))
+        if rerank.get("dynamic") and rerank.get("enabled", True) and rerank.get("calibrated_alpha") is None:
+            limit = rerank_budget(question, candidates, limit)
         candidates = candidates[:limit]
         trace = {
             "enabled": bool(rerank.get("enabled", True)),
@@ -617,9 +686,24 @@ class GenerationService:
         calibrated = alpha is not None and calibrated_threshold is not None
         if candidates and trace["enabled"]:
             try:
-                response = self.reranker.rerank(
-                    self._rerank_query(question), [str(item.get("text") or "") for item in candidates],
-                )
+                query = self._rerank_query(question)
+                docs = [str(item.get("text") or "") for item in candidates]
+                if settings.get("parent_child") and not calibrated and not question.get("answer_doubt"):
+                    original_size = sum(map(len, docs))
+                    docs = rank_documents(query, candidates)
+                    trace.update(parentChild=True, parentChars=original_size, childChars=sum(map(len,docs)))
+                cache = self.requests_cache
+                cache_key = digest(cache.space, "rank", trace["model"], getattr(self.reranker, "instruction", ""),
+                                   query, question.get("prompt_text"), result.get("searched_library_ids"),
+                                   [(c.get("library_id"), c.get("chunk_id")) for c in candidates], docs) if cache.path else ""
+                saved = cache.get(cache_key, len(docs))
+                if saved is not None and all(0 <= score <= 1 for score in saved):
+                    trace["cacheHit"] = True
+                    response = RerankResult(dict(enumerate(saved)), trace["model"], "", 0, 0)
+                else:
+                    response = self.reranker.rerank(query, docs)
+                    if cache.path and all(i in response.scores for i in range(len(docs))):
+                        cache.put(cache_key, [response.scores[i] for i in range(len(docs))])
                 trace.update({
                     "succeeded": True, "model": response.model,
                     "requestId": response.request_id, "tokens": response.tokens,
@@ -643,16 +727,26 @@ class GenerationService:
         elif trace["enabled"] and not candidates:
             trace.update({"degraded": True, "degradedReason": "no_candidates"})
 
-        final_limit = max(1, int(settings.get("final_top_k", 3)))
+        threshold = float(result.get("required_threshold") or settings.get("similarity_threshold", 0.5))
+        if trace["succeeded"] and not calibrated:
+            rows = [dict(embedding=c["embedding_score"], rerank=c["rerank_score"]) for c in candidates]
+            if rows[0]["embedding"] < threshold <= max(r["embedding"] for r in rows):
+                alt = alternative_index(rows, threshold)
+                trace["gateConflict"] = True
+                trace["alternativeRank"] = alt + 1 if alt else None
+                if alt and settings.get("resolve_conflicts") and not question.get("answer_doubt"):
+                    candidates.insert(0, candidates.pop(alt))
+                    trace["alternativeUsed"] = True
+        final_limit = min(4, max(1, int(settings.get("final_top_k", 4))))
         chosen: list[dict] = []
-        seen_books: set[tuple[str, str]] = set()
+        seen_pages: set[tuple] = set()
         for item in candidates:
-            book = (str(item.get("textbook") or item.get("source_file") or ""), str(item.get("textbook_version") or ""))
-            if book in seen_books:
+            page = evidence_page_key(item)
+            if page in seen_pages:
                 continue
             public_item = {key: value for key, value in item.items() if not key.startswith("_")}
             chosen.append(public_item)
-            seen_books.add(book)
+            seen_pages.add(page)
             if len(chosen) >= final_limit:
                 break
         if not chosen and candidates:
@@ -874,7 +968,7 @@ class GenerationService:
         route_counts = {"flash": 0, "flash_thinking": 0, "pro_thinking": 0}
         subject_routes: dict[str, int] = {}
         searched_library_ids: set[int] = set()
-        performance = {"latencies_ms": [], "prompt_tokens": 0, "completion_tokens": 0, "reasoning_tokens": 0, "cache_hits": 0, "cache_misses": 0, "error_codes": {}}
+        performance = _performance()
         selected_library_ids = (
             list(dict.fromkeys(int(item) for item in library_ids if int(item) > 0))
             if library_ids is not None else None
@@ -887,7 +981,14 @@ class GenerationService:
                 item for item in usable_libraries
                 if retrieval_compatible(item, current_profile)
             ]
-        retrieval_cache: dict[tuple[str, str], dict] = {}
+        if isinstance(self.retrieval, RetrievalService):
+            self.retrieval.dense = DenseBooks()
+        retrieval_cache = OrderedDict()
+        tags_batch = _BatchTags(self.database, set_id)
+        vector_cache = OrderedDict()
+        performance.update(vector_reuses=0, retrieval_reuses=0, retrieval_ms=0, embedding_ms=0)
+        performance.update(rerank_reuses=0, gate_conflicts=0)
+        performance.update(parent_chars=0, child_chars=0)
         counted_reranks: set[str] = set()
         pending: dict[Future, tuple[dict, dict]] = {}
         fatal_error: Optional[BaseException] = None
@@ -939,6 +1040,7 @@ class GenerationService:
             except Exception as exc:
                 fatal_error = fatal_error or exc
                 return
+            _record_usage(performance, outcome)
             if not retrieval_meets_threshold(outcome.retrieval):
                 self.database.save_generation_failure(
                     outcome.question["id"], "unmatched", "retrieval_below_threshold: 相似度未达到当前匹配阈值",
@@ -969,14 +1071,6 @@ class GenerationService:
                 performance["error_codes"][code] = performance["error_codes"].get(code, 0) + 1
             else:
                 package_meta = outcome.package.get("explanationMeta", {}) if outcome.package else {}
-                traces = package_meta.get("generationTrace") if isinstance(package_meta.get("generationTrace"), list) else []
-                if traces:
-                    performance["latencies_ms"].append(sum(max(0, int(item.get("elapsedMs") or 0)) for item in traces if isinstance(item, dict)))
-                    performance["prompt_tokens"] += sum(max(0, int(item.get("promptTokens") or 0)) for item in traces if isinstance(item, dict))
-                    performance["completion_tokens"] += sum(max(0, int(item.get("completionTokens") or 0)) for item in traces if isinstance(item, dict))
-                    performance["reasoning_tokens"] += sum(max(0, int(item.get("reasoningTokens") or 0)) for item in traces if isinstance(item, dict))
-                    performance["cache_hits"] += sum(item.get("cacheStatus") == "hit" for item in traces if isinstance(item, dict))
-                    performance["cache_misses"] += sum(item.get("cacheStatus") == "miss" for item in traces if isinstance(item, dict))
                 package_text = outcome.explanation or ""
                 stripped_text = package_text.strip()
                 matched_chunks = outcome.retrieval.get("matched_chunks") or []
@@ -1023,12 +1117,14 @@ class GenerationService:
                     })
                     if outcome.model_fallback:
                         package_meta["modelFallback"] = True
-                    self.database.save_generated_result(
-                        outcome.question["id"], "generated", package_meta["mode"],
+                    tags_batch.save(
+                        outcome.question, "generated", package_meta["mode"],
                         outcome.retrieval["top_score"], outcome.explanation,
                         outcome.retrieval["matched_chunks"], package=outcome.package,
                         write_tags="tags" in selected,
                     )
+                    if outcome.package.get("_verificationError"):
+                        fatal_error = fatal_error or outcome.package["_verificationError"]
                 else:
                     self.database.save_generated_result(
                         outcome.question["id"], "generated", "textbook",
@@ -1070,6 +1166,7 @@ class GenerationService:
                 cancel_unstarted()
             # Preserve results from requests already sent to the paid provider.
             drain_all()
+            tags_batch.flush()
             if state == "cancel":
                 raise CancelledError("任务已取消")
             control.checkpoint()
@@ -1077,18 +1174,45 @@ class GenerationService:
         def embed_batch(batch: list[dict]) -> dict[tuple[str, str], tuple[list[float] | None, str]]:
             unique: dict[tuple[str, str], str] = {}
             for question in batch:
-                cache_key = (question["subject"], question["prompt_text"])
+                cache_key = (question["subject"], question["prompt_text"], bool(question.get("answer_doubt")))
                 if cache_key not in retrieval_cache:
                     for _label, query in retrieval_queries(question):
                         unique.setdefault((question["subject"], query), query)
+                else:
+                    retrieval_cache.move_to_end(cache_key)
             if not unique:
                 return {}
+            cached = {}
+            store = self.requests_cache
+            dim = getattr(self.embedding_client, "dimension", None) or self.config.get("dashscope", {}).get("dimension")
+            fingerprints = {k: digest(store.space, "query", k) for k in unique} if store.path and dim else {}
+            for key in list(unique):
+                if key in vector_cache:
+                    cached[key] = (vector_cache[key], "")
+                    vector_cache.move_to_end(key)
+                    del unique[key]
+                elif fingerprints:
+                    saved = store.get(fingerprints[key], int(dim))
+                    if saved is not None:
+                        cached[key] = (saved, "")
+                        del unique[key]
+            performance["vector_reuses"] += len(cached)
+            if not unique:
+                return cached
             keys = list(unique)
             try:
                 vectors = self.embedding_client.get_embeddings([unique[key] for key in keys])
                 if len(vectors) != len(keys):
                     raise RuntimeError("Embedding 返回数量与题目数量不一致")
-                return {key: (vector, "") for key, vector in zip(keys, vectors)}
+                for key, vector in zip(keys, vectors):
+                    cached[key] = (vector, "")
+                    if vector is not None:
+                        vector_cache[key] = vector
+                        if fingerprints and len(vector) == int(dim):
+                            store.put(fingerprints[key], vector)
+                        if len(vector_cache) > 512:
+                            vector_cache.popitem(last=False)
+                return cached
             except Exception:
                 # A malformed input must not make the other nine questions fail.
                 isolated: dict[tuple[str, str], tuple[list[float] | None, str]] = {}
@@ -1096,9 +1220,11 @@ class GenerationService:
                     try:
                         vector = self.embedding_client.get_embeddings([unique[key]])[0]
                         isolated[key] = (vector, "")
+                        if fingerprints and vector is not None and len(vector) == int(dim):
+                            store.put(fingerprints[key], vector)
                     except Exception as exc:
                         isolated[key] = (None, str(exc))
-                return isolated
+                return {**cached, **isolated}
 
         executor = ThreadPoolExecutor(max_workers=target_concurrency, thread_name_prefix="medexplain-llm")
         cursor = 0
@@ -1147,13 +1273,16 @@ class GenerationService:
                     else:
                         viable.append(question)
 
+                started = time.monotonic()
                 embedded = {} if reuse_saved_evidence else embed_batch(viable)
+                performance["embedding_ms"] += round((time.monotonic() - started) * 1000)
                 for question in viable:
                     settle_control()
                     if fatal_error:
                         break
-                    key = (question["subject"], question["prompt_text"])
+                    key = (question["subject"], question["prompt_text"], bool(question.get("answer_doubt")))
                     result = retrieval_cache.get(key)
+                    performance["retrieval_reuses"] += int(result is not None)
                     if result is None:
                         if reuse_saved_evidence:
                             saved = list(question.get("evidence") or [])
@@ -1185,14 +1314,24 @@ class GenerationService:
                                 progress(f"向量失败：{question['external_id']}")
                                 continue
                             try:
+                                started = time.monotonic()
                                 result = self.retrieve_with_subject_fallback(
                                     question, query_vectors[0][2], usable_libraries, selected_library_ids,
                                     query_vectors,
                                 )
+                                performance["retrieval_ms"] += round((time.monotonic() - started) * 1000)
                                 searched_library_ids.update(
                                     int(item) for item in result.get("searched_library_ids") or []
                                 )
                                 retrieval_cache[key] = result
+                                if len(retrieval_cache) > 512:
+                                    retrieval_cache.popitem(last=False)
+                                info = result.get("retrieval_trace") or {}
+                                performance["rerank_reuses"] += int(bool(info.get("cacheHit")))
+                                performance["gate_conflicts"] += int(bool(info.get("gateConflict")))
+                                if info.get("parentChild") and info.get("succeeded") and not info.get("cacheHit"):
+                                    performance["parent_chars"] += info["parentChars"]
+                                    performance["child_chars"] += info["childChars"]
                             except Exception as exc:
                                 self.database.save_generated_result(
                                     question["id"], "error", "", 0, "", [], str(exc),
@@ -1236,6 +1375,20 @@ class GenerationService:
                     result = {**result, "matched_chunks": select_best_evidence(
                         question["prompt_text"], result.get("matched_chunks") or [],
                     )}
+                    for item in result["matched_chunks"]:
+                        if item.get("chunk_id") and item.get("text") and not item.get("quote"):
+                            stem = str((question.get("raw") or {}).get("question") or "")
+                            parent = trace.get("parentChild") and trace.get("succeeded")
+                            overlap = retrieval_settings.get("chunk_overlap",50)
+                            resolved = None
+                            if (parent or re.search("类|型",stem)) and isinstance(self.database, DatabaseManager):
+                                resolved = page_context(self.database.conn,item,overlap)
+                            if parent and resolved and resolved[0]!=item["text"]:
+                                item["text"] = resolved[0]
+                            else:
+                                item["text"] = self.database.complete_chunk_sentences(item["chunk_id"],item["text"],overlap)
+                            if resolved:
+                                item["text"] = with_heading(stem,item["text"],resolved[1])
                     result["matched_chunks"] = [
                         {**item, "evidence_grade": result["evidence_grade"]}
                         for item in result["matched_chunks"]
@@ -1272,6 +1425,7 @@ class GenerationService:
             raise
         finally:
             executor.shutdown(wait=True, cancel_futures=True)
+            tags_batch.flush()
 
         study_points_stats = {"updated": 0, "failed": 0}
         if "studyPoints" in selected:
@@ -1314,6 +1468,9 @@ class GenerationService:
                 write_tags="tags" in selected,
             )
             stats["generated"] += int(automatic_result["generated"])
+            for key, value in automatic_result.get("performance", {}).items():
+                if key != "error_codes":
+                    performance[key] += value
             stats["failed"] += int(automatic_result["failed"])
             stats["unmatched"] = max(0, stats["unmatched"] - int(automatic_result["generated"]))
         progress("任务完成")
@@ -1355,6 +1512,8 @@ class GenerationService:
         generated = package["explanation"] if package else self.llm_client.generate_fallback_explanation(question["prompt_text"])
         explanation = generated if generated.startswith(GENERAL_DISCLAIMER) else f"{GENERAL_DISCLAIMER}\n\n{generated}"
         if package:
+            from answer_check import check_generated
+            check_generated(self.llm_client, question, package)
             from question_format_v2 import normalize_blocks, blocks_to_markdown
             package.setdefault("explanationMeta", {}).update({
                 "mode": "general_knowledge", "evidenceGrade": "C",
@@ -1369,6 +1528,8 @@ class GenerationService:
                 )
                 raise ValueError("通识解析不完整，题目已保留在未匹配区，请重新生成")
             self.database.save_generated_result(question_pk,"generated","general_knowledge",question["match_score"],package["explanation"],question["evidence"],package=package)
+            if package.get("_verificationError"):
+                raise package["_verificationError"]
             explanation=package["explanation"]
         else:
             self.database.save_generated_result(question_pk,"generated","general_knowledge",question["match_score"],explanation,question["evidence"])
@@ -1391,6 +1552,8 @@ class GenerationService:
         pending: dict[Future, dict] = {}
         next_index = 0
         completed = generated = failed = 0
+        perf = _performance()
+        tags_batch = _BatchTags(self.database, set_id)
         fatal_error: Optional[BaseException] = None
         total = len(rows)
 
@@ -1404,6 +1567,7 @@ class GenerationService:
 
         def persist(outcome: ExplanationResult) -> None:
             nonlocal completed, generated, failed, fatal_error
+            _record_usage(perf, outcome)
             try:
                 if outcome.error:
                     self.database.save_generation_failure(
@@ -1440,12 +1604,14 @@ class GenerationService:
                             *package["explanationBlocks"],
                         ]
                         package["explanation"] = blocks_to_markdown(package["explanationBlocks"])
-                        self.database.save_generated_result(
-                            outcome.question["id"], "generated", "general_knowledge",
+                        tags_batch.save(
+                            outcome.question, "generated", "general_knowledge",
                             outcome.question.get("match_score") or 0, package["explanation"],
                             outcome.question.get("evidence") or [], package=package,
                             write_tags=write_tags,
                         )
+                        if package.get("_verificationError"):
+                            fatal_error = fatal_error or package["_verificationError"]
                         generated += 1
             except Exception as exc:
                 failed += 1
@@ -1487,6 +1653,7 @@ class GenerationService:
                         consume(future)
                     continue
                 if state == "pause" and not pending:
+                    tags_batch.flush()
                     control.checkpoint()
                     continue
                 limit = max(1, controller.snapshot()["limit"] * 2)
@@ -1507,9 +1674,10 @@ class GenerationService:
                     raise fatal_error
         finally:
             executor.shutdown(wait=True, cancel_futures=True)
+            tags_batch.flush()
         snapshot = controller.snapshot()
         report("批量通识生成完成")
-        return {"processed":completed,"generated":generated,"failed":failed,
+        return {"processed":completed,"generated":generated,"failed":failed,"performance":perf,
                 "peak_concurrency":snapshot["peak"],"throttle_events":snapshot["throttle_events"]}
 
 
