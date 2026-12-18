@@ -2,6 +2,7 @@
 import { computed, inject, onMounted, ref, watch } from "vue"
 import { PhMagnifyingGlass, PhTrash } from "@phosphor-icons/vue"
 import { invoke, type BridgeError } from "../lib/bridge"
+import QuestionFilter from "../components/QuestionFilter.vue"
 import LibraryPickerModal from "../components/review/LibraryPickerModal.vue"
 import { STATUS_OPTIONS, useQuestionsStore } from "../stores/questions"
 import QuestionDetailDrawer from "../components/QuestionDetailDrawer.vue"
@@ -22,6 +23,7 @@ const statusLabel = computed({
     run(() => store.applyStatusOption(option))
   },
 })
+const stringItems = (list: string[]) => list.map(value=>({label:value,value}))
 const bulkSubject = ref("")
 const confirmDelete = ref(false)
 const confirmPurge = ref(false)
@@ -179,27 +181,12 @@ function onPurge() {
         </div>
       </div>
       <div class="mb-3 flex flex-wrap items-center gap-2">
-        <select v-model="store.filters.set_id" :class="inputClass" @change="run(() => store.applyFilters())">
-          <option value="">全部批次</option>
-          <option v-for="set in store.filterOptions.sets" :key="set.id" :value="set.id">
-            {{ set.name }}（{{ set.question_count }}）
-          </option>
-        </select>
-        <select v-model="statusLabel" :class="inputClass">
-          <option v-for="option in STATUS_OPTIONS" :key="option.label" :value="option.label">{{ option.label }}</option>
-        </select>
-        <select v-model="store.filters.subject" :class="inputClass" @change="run(() => store.applyFilters())">
-          <option value="">全部学科</option>
-          <option v-for="subject in store.filterOptions.subjects" :key="subject" :value="subject">{{ subject }}</option>
-        </select>
-        <select v-model="store.filters.tag" :class="inputClass" @change="run(() => store.applyFilters())">
-          <option value="">全部标签</option>
-          <option v-for="tag in store.filterOptions.tags" :key="tag" :value="tag">{{ tag }}</option>
-        </select>
-        <select v-model="store.filters.question_source" :class="inputClass" @change="run(() => store.applyFilters())">
-          <option value="">全部来源</option>
-          <option v-for="source in store.filterOptions.sources" :key="source" :value="source">{{ source }}</option>
-        </select>
+        <QuestionFilter label="全部批次" v-model="store.filters.set_id"
+          :items="store.filterOptions.sets.map(s=>({value:s.id,label:s.name+'（'+s.question_count+'）'}))" @change="run(() => store.applyFilters())" />
+        <QuestionFilter label="全部状态" v-model="statusLabel" :items="stringItems(STATUS_OPTIONS.slice(1).map(s=>s.label))" />
+        <QuestionFilter label="全部学科" v-model="store.filters.subject" :items="stringItems(store.filterOptions.subjects)" @change="run(() => store.applyFilters())" />
+        <QuestionFilter label="全部标签" v-model="store.filters.tag" :items="stringItems(store.filterOptions.tags)" @change="run(() => store.applyFilters())" />
+        <QuestionFilter label="全部来源" v-model="store.filters.question_source" :items="stringItems(store.filterOptions.sources)" @change="run(() => store.applyFilters())" />
         <input
           v-model="searchDraft" :class="inputClass" placeholder="搜索题目 ID 或题干"
           style="width: 200px" @keyup.enter="search"

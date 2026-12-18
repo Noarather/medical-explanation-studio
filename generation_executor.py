@@ -12,6 +12,19 @@ from llm_client import ExplanationPackageError, LLMRequestError
 from answer_check import check_generated
 
 
+class BudgetReached(RuntimeError):
+    pass
+
+
+def usage_meter(settings, perf, rank_tokens):
+    counts = [perf["prompt_tokens"] + perf.get("second_input",0), perf["completion_tokens"] + perf.get("second_output",0), rank_tokens]
+    rates = [float(settings.get(k+"_price") or 0) for k in ("input","output","rank")]
+    cost = sum(n*p for n,p in zip(counts,rates))/1e6 if all(rates) else None
+    reached = (0 < float(settings.get("token_budget") or 0) <= sum(counts)
+               or 0 < float(settings.get("cost_budget") or 0) <= (cost or 0))
+    return sum(counts), cost, reached
+
+
 class FatalGenerationError(RuntimeError):
     """A provider/account error that should stop the whole generation job."""
 
@@ -32,12 +45,22 @@ class AdaptiveConcurrencyController:
         self._successes = 0
         self._cooldown_until = 0.0
         self._throttle_events = 0
+        self._recent = []
+        self.stop_check = None
+        self._pro = None
+        self._started = threading.local()
+
+    def check_stop(self):
+        if self.stop_check:
+            self.stop_check()
 
     def acquire(self) -> None:
         with self._condition:
             while True:
+                self.check_stop()
                 delay = self._cooldown_until - self._clock()
                 if delay <= 0 and self._active < self._limit:
+                    self._started.at = self._clock()
                     self._active += 1
                     self._peak = max(self._peak, self._active)
                     return
@@ -50,7 +73,13 @@ class AdaptiveConcurrencyController:
 
     def report_success(self) -> None:
         with self._condition:
+            now = self._clock()
+            self._recent = (self._recent + [now - getattr(self._started,"at",now)])[-30:]
             self._successes += 1
+            if self.adaptive and len(self._recent)==30 and sum(self._recent[-10:]) > max(10,sum(self._recent[:20])):
+                self._limit = max(1,self._limit-1)
+                self._successes = 0
+                self._recent.clear()
             if self.adaptive and self._limit < self.target and self._successes >= self.success_window:
                 self._limit += 1
                 self._successes = 0
@@ -69,6 +98,7 @@ class AdaptiveConcurrencyController:
         with self._condition:
             return {
                 "limit": self._limit,
+                "cooldown": max(0,round(self._cooldown_until-self._clock())),
                 "active": self._active,
                 "peak": self._peak,
                 "throttle_events": self._throttle_events,
@@ -124,8 +154,9 @@ def rerank_budget(question, candidates, cap):
 
 def route_generation(question: dict, retrieval: dict, settings: dict) -> GenerationRoute:
     """Choose a model locally; retrieval confidence is deliberately not a difficulty signal."""
-    flash = str(settings.get("flash_model") or settings.get("model") or "deepseek-flash")
-    pro = str(settings.get("hard_model") or "deepseek-v4-pro")
+    from model_config import current_model
+    flash = current_model(settings.get("flash_model") or settings.get("model") or "deepseek-flash")
+    secondary = current_model(settings.get("hard_model") or flash)
     smart = bool(settings.get("smart_routing", True))
     allow_pro = bool(settings.get("hard_use_pro", True)) and not bool(settings.get("force_flash", False))
     raw = question.get("raw") if isinstance(question.get("raw"), dict) else {}
@@ -164,8 +195,8 @@ def route_generation(question: dict, retrieval: dict, settings: dict) -> Generat
             correct = next((opt[2:].strip() for opt in options if opt[:1] == answer and opt[1:2] in (".","、","．")), "")
             if len(correct) >= 3 and correct in text:
                 return GenerationRoute(flash, False, score, ["direct_option_match"], 3200, flash)
-    if score >= 3 and allow_pro:
-        return GenerationRoute(pro, True, score, reasons or ["complex"], 6000, flash)
+    if score >= 3 and allow_pro and secondary != flash:
+        return GenerationRoute(secondary, True, score, reasons or ["complex"], 6000, flash)
     if score >= 1:
         return GenerationRoute(flash, True, score, reasons, 6000, flash)
     return GenerationRoute(flash, False, score, reasons or ["simple_direct"], 3200, flash)
@@ -213,12 +244,15 @@ def generate_with_retry(
     attempts = max(1, int(max_retries))
     fallback_used = False
     for attempt in range(attempts + 1):
-        controller.acquire()
+        # Model-specific rate windows share the bounded executor, not their cooldowns.
+        active_controller = controller._pro if controller._pro and _is_pro_route(route) else controller
+        active_controller.acquire()
         gate_acquired = False
         try:
             if pro_gate and _is_pro_route(route):
                 pro_gate.acquire()
                 gate_acquired = True
+                active_controller.check_stop()
             if hasattr(llm_client, "generate_explanation_package"):
                 try:
                     package = llm_client.generate_explanation_package(
@@ -239,6 +273,8 @@ def generate_with_retry(
                 explanation = llm_client.generate_explanation(
                     question["prompt_text"], retrieval["matched_chunks"]
                 )
+        except BudgetReached:
+            raise
         except LLMRequestError as exc:
             if exc.billing_error:
                 raise FatalGenerationError(str(exc)) from exc
@@ -258,10 +294,11 @@ def generate_with_retry(
                     error_code=_provider_error_code(exc), route=route, attempts=attempt + 1,
                     model_fallback=fallback_used,
                     http_status=exc.status_code,
+                    generation_trace=list(getattr(exc, 'request_meta', {}).get('requests') or []),
                 )
             fallback = base_delay * (2**attempt) * (0.5 + max(0.0, min(1.0, random_value())))
             delay = max(exc.retry_after, fallback)
-            controller.report_throttle(delay)
+            active_controller.report_throttle(delay)
         except ExplanationPackageError as exc:
             return ExplanationResult(
                 question, retrieval, error=str(exc), error_kind="validation",
@@ -277,7 +314,7 @@ def generate_with_retry(
                 model_fallback=fallback_used,
             )
         else:
-            controller.report_success()
+            active_controller.report_success()
             return ExplanationResult(
                 question, retrieval, explanation=explanation, package=package,
                 route=route, attempts=attempt + 1, model_fallback=fallback_used,
@@ -285,7 +322,7 @@ def generate_with_retry(
         finally:
             if gate_acquired:
                 pro_gate.release()
-            controller.release()
+            active_controller.release()
         # The shared controller enforces the cooldown before the next acquire.
         sleep(0)
     return ExplanationResult(
@@ -320,6 +357,7 @@ def generate_general_with_retry(
                     question, {}, error=str(exc), error_kind="provider",
                     error_code=_provider_error_code(exc), attempts=attempt + 1,
                     http_status=exc.status_code,
+                    generation_trace=list(getattr(exc, 'request_meta', {}).get('requests') or []),
                 )
             fallback = base_delay * (2**attempt) * (0.5 + max(0.0, min(1.0, random_value())))
             controller.report_throttle(max(exc.retry_after, fallback))

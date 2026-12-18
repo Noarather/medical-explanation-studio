@@ -70,7 +70,9 @@ class JobRunner(QObject):
             return
         job = self._database.next_queued_job()
         if not job:
+            self._timer.setInterval(6000)
             return
+        self._timer.setInterval(900)
         if getattr(sys, "frozen", False):
             program, args = sys.executable, ["--worker", job["id"]]
         else:
@@ -94,6 +96,11 @@ class JobsBridge(BridgeBase):
         super().__init__(parent)
         self._database_path = database_path
         self._runner = runner
+
+    def api_metrics(self, job_id: str) -> dict:
+        with DatabaseManager(self._database_path) as db:
+            row = db.conn.execute("SELECT pending,metrics FROM generation_activity WHERE job_id=?",(job_id,)).fetchone()
+            return {**json.loads(row["metrics"]), "pending":row["pending"]} if row else {}
 
     def api_list(self) -> dict:
         with DatabaseManager(self._database_path) as database:

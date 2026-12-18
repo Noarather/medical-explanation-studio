@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, provide, ref } from "vue"
+import { watch, onMounted, provide, ref } from "vue"
 import AppSidebar from "./components/AppSidebar.vue"
 import TopBar from "./components/TopBar.vue"
 import JobsDrawer from "./components/JobsDrawer.vue"
@@ -8,11 +8,16 @@ import UiToast from "./components/UiToast.vue"
 import type { BridgeError } from "./lib/bridge"
 import { useJobsStore } from "./stores/jobs"
 
+import { useDashboardStore } from "./stores/dashboard"
+
 const jobsOpen = ref(false)
 const settingsOpen = ref(false)
 const toastRef = ref<InstanceType<typeof UiToast> | null>(null)
 const jobs = useJobsStore()
 
+watch(settingsOpen,open=>{
+  if (!open) void useDashboardStore().refresh(true).catch(()=>{})
+})
 provide("openSettings", () => { settingsOpen.value = true })
 provide("openJobs", () => { jobsOpen.value = true })
 function toast(message: string, tone?: "default" | "success" | "destructive") {

@@ -7,12 +7,12 @@ export const useDashboardStore = defineStore("dashboard", {
     apiStatus: null as { deepseek: boolean; dashscope: boolean; llm?: boolean } | null,
   }),
   actions: {
-    async refresh() {
+    async refresh(force=false) {
       const [counts, apiStatus] = await Promise.all([
-        invoke<Record<string, number>>("dashboard", "counts"),
-        invoke<{ deepseek: boolean; dashscope: boolean; llm?: boolean }>("dashboard", "api_status"),
+        invoke<{counts: Record<string, number>}>("dashboard", "snapshot", {force}),
+        !force && this.apiStatus ? this.apiStatus : invoke<{ deepseek: boolean; dashscope: boolean; llm?: boolean }>("dashboard", "api_status"),
       ])
-      this.counts = counts
+      this.counts = counts.counts
       this.apiStatus = apiStatus
     },
   },

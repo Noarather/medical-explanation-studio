@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref } from "vue"
+import {invoke} from "../lib/bridge"
 import { PhX, PhPause, PhPlay, PhStop, PhTrash } from "@phosphor-icons/vue"
 import { useJobsStore, type JobRow } from "../stores/jobs"
 
@@ -7,6 +8,13 @@ defineProps<{ open: boolean }>()
 const emit = defineEmits<{ (e: "update:open", v: boolean): void }>()
 
 const jobs = useJobsStore()
+const metrics = ref<Record<string,string>>({})
+async function showMetrics(id:string) {
+  try {
+    const m=await invoke<Record<string,number>>("jobs","metrics",{job_id:id})
+    metrics.value[id]=m.tokens==null?"暂无用量记录":`本轮输入 ${m.inputTokens}（缓存 ${m.cacheInput}） · 输出 ${m.outputTokens} · 重排 ${m.rerankTokens} Token · 向量复用 ${m.vectorReuse} · 重排复用 ${m.rankReuse} · 限流 ${m.throttle_events} 次`+(m.estimatedCost==null?"":" · 估算 ¥"+m.estimatedCost.toFixed(4))
+  } catch {metrics.value[id]="暂时无法读取用量"}
+}
 const selected = ref<Set<string>>(new Set())
 
 const TERMINAL = ["completed", "failed", "cancelled"]
@@ -43,6 +51,10 @@ function label(status: string): string {
 }
 function percent(job: JobRow): number {
   return job.progress_total > 0 ? Math.round((job.progress_current / job.progress_total) * 100) : 0
+}
+function resume(job:JobRow) {
+  if (job.message?.includes("结果待确认") && !window.confirm("上次中断时请求可能已收费，继续会重新提交未保存题。确定继续？")) return
+  return jobs.control(job.id,"resume")
 }
 function toggleSelect(id: string, checked: boolean) {
   const next = new Set(selected.value)
@@ -104,6 +116,7 @@ async function clearFinished() {
         </div>
         <div class="mt-0.5 text-xs text-foreground-secondary">{{ TYPE_LABELS[job.job_type] ?? job.job_type }}</div>
 
+        <div v-if="job.job_type==='generate'" class="text-xs mt-1"><button class="text-primary" @click="showMetrics(job.id)">查看本轮用量</button> {{metrics[job.id]}}</div>
         <div v-if="job.status === 'running' || job.status === 'paused'" class="mt-2">
           <div class="h-1 overflow-hidden rounded bg-muted">
             <div class="h-full bg-primary transition-[width] duration-base" :style="{ width: percent(job) + '%' }"></div>
@@ -128,7 +141,7 @@ async function clearFinished() {
           <button
             v-else
             class="flex h-7 items-center gap-1 rounded-md px-2 text-xs text-foreground-secondary transition-colors duration-fast hover:bg-muted"
-            @click="jobs.control(job.id, 'resume')"
+            @click="resume(job)"
           >
             <PhPlay :size="14" /> {{ job.message?.includes('API 欠费') ? '充值后继续' : '继续' }}
           </button>

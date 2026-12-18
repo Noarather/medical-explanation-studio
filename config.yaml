@@ -9,8 +9,9 @@ generation:
   concurrency: 8
   adaptive_concurrency: true
   smart_routing: true
+  # Secondary routing is only available for non-DeepSeek providers.
   hard_use_pro: true
-  hard_model: "deepseek-v4-pro"
+  hard_model: "deepseek-flash"
   pro_concurrency: 2
   force_flash: false
   max_retries: 3

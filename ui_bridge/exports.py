@@ -37,12 +37,15 @@ class ExportsBridge(BridgeBase):
                     return export(database,set_id,target,progress=progress)
                 if mode == 'issues':
                     progress('写入问题报告',0,0)
-                    return {'path':ExportService(database).export_issues(set_id,target)}
+                    return {'path':ExportService(database).export_issues(set_id,target,progress=progress)}
                 from auto_review import run
                 progress('检查审核状态',0,0)
                 run(database,set_id)
                 return ExportService(database).export(set_id,target,split_by_subject,progress=progress)
         return self._tasks.start(mode,execute)
+
+    def api_cancel(self, token: str) -> dict:
+        return self._tasks.cancel(token)
 
     def api_status(self, token: str) -> dict:
         return self._tasks.status(token)

@@ -20,8 +20,14 @@ from services import (
 def usage_summary(result):
     perf = result.get("performance") or {}
     n = perf.get("traced_questions", 0)
+    second = ""
+    if perf.get("second_attempts"):
+        second = (f"；二次检索 {perf['second_attempts']} 题，选证 {perf.get('second_hits',0)} 题"
+                  f"，另计 {perf.get('second_input',0)+perf.get('second_output',0):,} Token")
+        if perf.get("selection_reuses"):
+            second += f"（复用选证 {perf['selection_reuses']} 次）"
     if not n:
-        return ""
+        return second
     inputs, outputs = perf["prompt_tokens"], perf["completion_tokens"]
     cached = perf["cached_prompt_tokens"]
     text = (f"；生成用量（{n} 题有记录）：输入 {inputs:,} / 输出 {outputs:,} Token"
@@ -37,7 +43,7 @@ def usage_summary(result):
         text += f"；重排候选正文 {perf['parent_chars']:,} → {perf['child_chars']:,} 字符（不含缓存）"
     if perf.get("answer_flags"):
         text += (f"；答案待核对 {perf['answer_flags']} 题，独立复核另计 {perf['verification_tokens']:,} Token")
-    return text
+    return text + second
 
 
 def _embedding(config: dict) -> EmbeddingClient:
@@ -193,6 +199,12 @@ def run_job(job_id: str) -> int:
             database.add_job_event(job_id, "任务取消", "warning")
             return 0
         except Exception as exc:
+            from generation_executor import BudgetReached
+            if isinstance(exc, BudgetReached):
+                database.set_job_control(job_id,"pause")
+                database.update_job(job_id,status="paused",message=str(exc))
+                database.add_job_event(job_id,str(exc),"warning")
+                return 0
             from provider_errors import BILLING_MESSAGE, is_billing_error
             if is_billing_error(exc):
                 database.set_job_control(job_id, "pause")

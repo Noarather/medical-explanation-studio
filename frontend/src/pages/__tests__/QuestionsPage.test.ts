@@ -23,7 +23,7 @@ it("状态下拉显示与 store 中持久化的筛选保持一致", async () => 
   store.filters.review_status = "pending"
   store.filters.pipeline_status = "generated"
   const page = mountPage(); await flushPromises()
-  expect((page.findAll("select")[1].element as HTMLSelectElement).value).toBe("已生成待审核")
+  expect(page.get('[aria-label="全部状态"]').text()).toContain("已生成待审核")
 })
 
 it("整批入口要求选择批次和费用确认，不沿用分页、搜索或勾选范围", async () => {
@@ -55,4 +55,22 @@ it("已有活动任务时禁止整批首次生成", async () => {
   await page.get('[data-testid="generation-consent"]').setValue(true)
   expect(page.get('[data-testid="generation-choose"]').attributes("disabled")).toBeDefined()
   expect(page.text()).toContain("本批次已有生成任务")
+})
+
+it("五个筛选均能点击，状态可用鼠标选择，键盘可取消",async()=>{
+  const page=mountPage(); await flushPromises()
+  const controls=page.findAll('[role="combobox"]')
+  expect(controls).toHaveLength(5)
+  for(const c of controls){
+    await c.trigger("click")
+    expect(document.querySelector('[role="listbox"]')).toBeTruthy()
+    await c.trigger("keydown",{key:"Escape"})
+    expect(document.querySelector('[role="listbox"]')).toBeNull()
+  }
+  await controls[1].trigger("click")
+  const option=Array.from(document.querySelectorAll<HTMLElement>('[role="option"]')).find(el=>el.textContent==="未匹配")
+  option!.click()
+  await flushPromises()
+  expect(useQuestionsStore().filters.pipeline_status).toBe("unmatched")
+  page.unmount()
 })

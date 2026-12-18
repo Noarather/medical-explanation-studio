@@ -1,5 +1,5 @@
 ﻿#define MyAppName "医学题库智能解析"
-#define MyAppVersion "2.2.23"
+#define MyAppVersion "2.2.28"
 #define MyAppExeName "MedExplainStudio.exe"
 
 [Setup]

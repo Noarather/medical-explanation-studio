@@ -12,6 +12,15 @@ const emit = defineEmits<{ (e: "update:open", v: boolean): void }>()
 const settings = useSettingsStore()
 const toast = inject<(message: string, tone?: "default" | "success" | "destructive") => void>("toast", () => {})
 
+const cacheInfo = ref("")
+async function cacheAction(clear=false) {
+  if (clear && !window.confirm("清除向量与重排缓存？不删除题目、教材或索引。再次检索可能收费。")) return
+  try {
+    const info=await invoke<{entries:number;bytes:number}>("settings",clear?"cache_clear":"cache_stats")
+    cacheInfo.value=info.entries+" 条 · 有效数据 "+(info.bytes/1048576).toFixed(2)+" MB"
+  } catch(e) {toast((e as Error).message,"destructive")}
+}
+
 type FieldType = "text" | "number" | "checkbox" | "textarea"
 interface FieldDef { key: string; label: string; type: FieldType }
 
@@ -43,7 +52,9 @@ const GROUPS: { id: string; label: string; fields: FieldDef[] }[] = [
       { key: "rerank_model", label: "Rerank 模型", type: "text" },
       { key: "rerank_candidate_count", label: "Rerank 候选数", type: "number" },
       { key: "rerank_dynamic", label: "动态重排候选（实验）", type: "checkbox" },
-      { key: "request_cache", label: "跨任务复用向量和重排分数", type: "checkbox" },
+      { key: "request_cache", label: "跨任务复用向量、重排及核验过的选证", type: "checkbox" },
+      { key: "rewrite_first", label: "二次检索先改写再合并选证（实验）", type: "checkbox" },
+      { key: "second_search", label: "未匹配时二次检索（Flash，额外计费）", type: "checkbox" },
       { key: "dense_books", label: "全书向量补充召回（实验）", type: "checkbox" },
       { key: "resolve_conflicts", label: "评分冲突时检查后续候选（实验）", type: "checkbox" },
       { key: "parent_child", label: "短片段重排、完整段落解析（实验）", type: "checkbox" },
@@ -55,6 +66,15 @@ const GROUPS: { id: string; label: string; fields: FieldDef[] }[] = [
     id: "generation",
     label: "生成",
     fields: [
+      { key:"generation_lean_prompt",label:"精简教学提示（实验）",type:"checkbox" },
+      { key:"generation_economy_prompt",label:"压缩重复说明（实验）",type:"checkbox" },
+      { key:"generation_shared_prefix",label:"教材解析共享固定提示前缀（实验）",type:"checkbox" },
+      { key:"generation_unique_evidence",label:"相同证据正文只发送一次（实验）",type:"checkbox" },
+      { key:"generation_token_budget",label:"本轮教材生成 Token 预算",type:"number" },
+      { key:"generation_cost_budget",label:"本轮教材生成费用预算（元）",type:"number" },
+      { key:"generation_input_price",label:"输入单价（元/百万 Token）",type:"number" },
+      { key:"generation_output_price",label:"输出单价（元/百万 Token）",type:"number" },
+      { key:"generation_rank_price",label:"重排单价（元/百万 Token）",type:"number" },
       { key: "generation_concurrency", label: "生成并发", type: "number" },
       { key: "generation_adaptive_concurrency", label: "自适应并发", type: "checkbox" },
       { key: "generation_smart_routing", label: "智能路由", type: "checkbox" },
@@ -79,7 +99,9 @@ const activeTab = ref("api")
 const draft = reactive<Record<string, string>>({ llm_provider: "deepseek" })
 const providerId = computed(() => draft.llm_provider || "deepseek")
 const provider = computed(() => PROVIDERS.find(p => p.id === providerId.value) || PROVIDERS[0]!)
-const hardModelKey = computed(() => providerId.value === "deepseek" ? "generation_hard_model" : `${providerId.value}_hard_model`)
+const hardModelKey = computed(() => providerId.value + "_hard_model")
+const officialFlash = computed(() => providerId.value === "deepseek" && /^https:\/\/api\.deepseek\.com(?::443)?(?:\/|$)/i.test(draft.deepseek_base_url || ""))
+const secondaryFields = new Set(["generation_hard_use_pro", "generation_force_flash", "generation_pro_concurrency"])
 const credentialDraft = reactive<Record<string, string>>({})
 const saving = ref(false)
 const testing = reactive<Record<string, boolean>>({})
@@ -104,7 +126,7 @@ function applyPreset() {
 function savePreset() {
   const name=presetName.value.trim()
   if (!name) {toast("请填写配置方案名称", "destructive");return}
-  const fields=Object.fromEntries(Object.entries(draft).filter(([key]) => key.startsWith("llm_") || key.startsWith(`${providerId.value}_`) || (providerId.value === "deepseek" && key === "generation_hard_model")))
+  const fields=Object.fromEntries(Object.entries(draft).filter(([key]) => key.startsWith("llm_") || key.startsWith(`${providerId.value}_`)))
   const item={name,settings:fields}
   const index=presets.value.findIndex(p=>p.name===name)
   if (index>=0) presets.value[index]=item
@@ -261,11 +283,12 @@ const inputClass =
           <label class="block text-sm">API URL
             <input v-model="draft[`${providerId}_base_url`]" :class="inputClass" aria-label="API URL" placeholder="https://服务地址/v1" spellcheck="false" />
           </label>
-          <label class="block text-sm">模型名称
+          <p v-if="officialFlash" class="text-sm">deepseek-flash · 自动使用官方最新 Flash，难题也使用此模型。智能路由只调整思考模式。</p>
+          <label v-else class="block text-sm">模型名称
             <input v-model="draft[`${providerId}_model`]" list="llm-model-options" :class="inputClass" aria-label="模型名称" placeholder="填写服务商提供的模型 ID" spellcheck="false" />
             <datalist id="llm-model-options"><option v-for="model in modelOptions" :key="model" :value="model" /></datalist>
           </label>
-          <button v-if="openaiCompatible" class="text-sm text-primary" :disabled="testing[providerId]" @click="fetchModels">读取服务提供的模型列表（也可直接手填）</button>
+          <button v-if="openaiCompatible && !officialFlash" class="text-sm text-primary" :disabled="testing[providerId]" @click="fetchModels">读取服务提供的模型列表（也可直接手填）</button>
           <label class="block text-sm">{{ provider.label }} API Key
             <span class="text-xs text-foreground-secondary">{{ settings.credentials[providerId] ? '（已保存，留空沿用；更换地址需重填）' : '（未配置）' }}</span>
             <input v-model="credentialDraft[providerId]" type="password" :class="inputClass" aria-label="模型 API Key" autocomplete="off" placeholder="请输入 API Key" />
@@ -277,7 +300,7 @@ const inputClass =
             {{ testResults[providerId]!.message }} <span v-if="testResults[providerId]!.elapsed_ms !== undefined">（{{ testResults[providerId]!.elapsed_ms }} ms）</span>
           </p>
           <p class="text-xs text-foreground-secondary">测试使用当前填写内容，实际请求一次模型，会产生少量 API 用量。测试不会保存配置；保存后对新任务生效。密钥存入 Windows 凭据管理器。</p>
-          <details class="text-sm"><summary class="cursor-pointer">可选：难题备用模型</summary>
+          <details v-if="providerId !== 'deepseek'" class="text-sm"><summary class="cursor-pointer">可选：难题备用模型</summary>
             <input v-model="draft[hardModelKey]" :class="inputClass" aria-label="难题备用模型" placeholder="同一服务下的备用模型 ID，留空使用主模型" />
             <p class="mt-1 text-xs text-foreground-secondary">备用模型与主模型共用地址、协议和密钥；复杂题路由在“生成”页配置。自定义中转可以填任意受支持模型 ID。</p>
           </details>
@@ -293,9 +316,10 @@ const inputClass =
 
         <MnemonicLibraryPanel v-else-if="activeTab === 'mnemonics'" />
         <div v-else class="space-y-4">
+          <div v-if="activeTab==='retrieval'" class="flex gap-4 text-sm"><button @click="cacheAction()">查看本地缓存</button><button @click="cacheAction(true)">清除缓存</button>{{cacheInfo}}</div>
           <template v-for="group in GROUPS" :key="group.id">
             <template v-if="activeTab === group.id">
-              <div v-for="field in group.fields" :key="field.key">
+              <div v-for="field in group.fields.filter(f => providerId !== 'deepseek' || !secondaryFields.has(f.key))" :key="field.key">
                 <label v-if="field.type === 'checkbox'" class="flex items-center gap-2 text-sm">
                   <input
                     type="checkbox"

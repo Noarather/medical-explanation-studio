@@ -122,6 +122,14 @@ def run(database, set_id=""):
         if enabled:
             result["checked"] = len(rows)
             result["approved"] = sum(approve_success(database, row[0]) for row in rows)
+        return summary(database, set_id, result)
+
+
+def summary(database, set_id="", result=None):
+    if result is None:
+        result = dict(enabled=database.get_setting("review.auto_enabled", "1") != "0",
+                      checked=0, approved=0, revoked=0)
+    with database.conn:
         reasons = Counter()
         for row in database.conn.execute("""SELECT pipeline_status,retrieval_status,generation_status FROM imported_questions
             WHERE (?='' OR set_id=?) AND review_status NOT IN ('approved','rejected') AND (pipeline_status IN ('error','unmatched','no_library')

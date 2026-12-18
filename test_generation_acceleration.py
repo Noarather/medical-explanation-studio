@@ -289,25 +289,26 @@ class GenerationAccelerationTests(unittest.TestCase):
         self.assertIn("no_compatible_library", database.writes[0]["error"])
         self.assertEqual(embedding.calls, [])
 
-    def test_smart_route_uses_flash_thinking_and_pro_without_using_match_score(self):
+    def test_smart_route_uses_flash_thinking_without_pro_or_match_score(self):
         simple = {"prompt_text": "药动学的定义是？", "raw": {"type": "A1", "difficulty": "easy", "answer": "A"}}
         medium = {"prompt_text": "患者服药后出现皮疹，应如何处理？", "raw": {"type": "A2", "difficulty": "medium", "answer": "B"}}
         hard = {"prompt_text": "计算半衰期与清除率", "raw": {"type": "A3", "difficulty": "hard", "answer": "C"}}
         settings = {"smart_routing": True, "hard_use_pro": True, "hard_model": "deepseek-v4-pro"}
         self.assertEqual((route_generation(simple, {"top_score": .1}, settings).model, route_generation(simple, {"top_score": .95}, settings).thinking), ("deepseek-flash", False))
         self.assertTrue(route_generation(medium, {}, settings).thinking)
-        self.assertEqual(route_generation(hard, {}, settings).model, "deepseek-v4-pro")
+        self.assertEqual(route_generation(hard, {}, settings).model, "deepseek-flash")
+        self.assertTrue(route_generation(hard, {}, settings).thinking)
 
-    def test_pro_unavailable_falls_back_to_flash_thinking(self):
+    def test_custom_secondary_unavailable_falls_back_to_flash_thinking(self):
         class RoutedLLM:
             def __init__(self): self.routes = []
             def generate_explanation_package(self, _prompt, _evidence, _tags, *, route):
                 self.routes.append((route.model, route.thinking))
-                if route.model == "deepseek-v4-pro":
+                if route.model == "custom-secondary":
                     raise LLMRequestError("model unavailable", status_code=404, fatal_global=True)
                 return {"explanation": "成功"}
         llm = RoutedLLM()
-        route = GenerationRoute("deepseek-v4-pro", True, 4, ["hard_or_a3_a4"], 6000)
+        route = GenerationRoute("custom-secondary", True, 4, ["hard_or_a3_a4"], 6000)
         outcome = generate_with_retry(
             llm, {"prompt_text": "题目"}, {"matched_chunks": []},
             AdaptiveConcurrencyController(2), 2, route=route,
@@ -315,7 +316,7 @@ class GenerationAccelerationTests(unittest.TestCase):
         )
         self.assertFalse(outcome.error)
         self.assertTrue(outcome.model_fallback)
-        self.assertEqual(llm.routes, [("deepseek-v4-pro", True), ("deepseek-flash", True)])
+        self.assertEqual(llm.routes, [("custom-secondary", True), ("deepseek-flash", True)])
 
     def test_below_threshold_result_never_calls_textbook_generation(self):
         class CountingLLM:

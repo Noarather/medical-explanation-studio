@@ -15,10 +15,23 @@ def digest(*parts):
                                      separators=(",", ":")).encode()).hexdigest()
 
 
+def cache_info(database_path, clear=False):
+    path = Path(str(database_path) + ".rag.sqlite3")
+    if not path.is_file():
+        return dict(entries=0, bytes=0)
+    with closing(sqlite3.connect(path, timeout=.3)) as conn:
+        if clear:
+            with conn:
+                conn.execute("DELETE FROM entries")
+        n, size = conn.execute("SELECT count(*),coalesce(sum(length(v)),0) FROM entries").fetchone()
+        return dict(entries=n, bytes=size, disk=path.stat().st_size)
+
+
 class RequestCache:
     """Optional sidecar: failure or contention must never block generation."""
     def __init__(self, database, config, client):
         self.path = None
+        self.space = None
         path = getattr(database, "path", None)
         settings = config.get("retrieval", {})
         if not isinstance(path, Path) or str(path) == ":memory:" or not settings.get("request_cache", False):

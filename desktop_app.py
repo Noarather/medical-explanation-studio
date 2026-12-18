@@ -89,6 +89,9 @@ class MainWindow(QMainWindow):
         self.view.page().setWebChannel(self.channel)
         self.setCentralWidget(self.view)
         self.view.load(frontend_url())
+        from threading import Thread
+        from book_relocation import refresh
+        Thread(target=refresh,args=(self.database_path,),daemon=True).start()
         self.runner.start()
 
     def closeEvent(self, event) -> None:

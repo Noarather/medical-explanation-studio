@@ -14,7 +14,7 @@ from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 
 from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
-from model_config import normalized_url, safe_error
+from model_config import current_model, normalized_url, safe_error
 from model_gateway import complete_native, GatewayError
 from teaching_prompts import SYSTEM_PROMPT, general_prompt, stamp_pedagogy, textbook_prompt
 from mnemonic_library import apply_selections, selection_prompt
@@ -278,7 +278,18 @@ def build_evidence_excerpt(
             highlights.append(value)
         if len(highlights) >= 8:
             break
-    return supplied, highlights
+    # Map the normalized match back to its exact physical-page substring.
+    original = str(evidence.get("quote") or evidence.get("text") or "")
+    if supplied and supplied not in original:
+        match = re.search(r"\s+".join(re.escape(part) for part in supplied.split()), original)
+        if match and len(match.group()) <= 500:
+            supplied = match.group()
+    if supplied and supplied in original and not supplied.endswith(("。","！","？","；")):
+        end = original.index(supplied) + len(supplied)
+        suffix = re.match(r"[^。！？；\n]{0,80}[。！？；]", original[end:])
+        if suffix and len(supplied)+len(suffix.group()) <= 200:
+            supplied += suffix.group()
+    return supplied, [word for word in highlights if word in supplied]
 
 
 def build_local_context_summary(question: str, evidence: dict, max_chars: int = 320) -> str:
@@ -331,6 +342,21 @@ def evidence_page_key(item: dict) -> tuple:
     return (source, item.get("textbook"), item.get("textbook_version"), None)
 
 
+def evidence_body(items, citation, unique=False):
+    seen = {}
+    blocks = []
+    for index, item in enumerate(items, 1):
+        text = item["text"]
+        if unique and text in seen:
+            text = f"正文与证据 E{seen[text]} 完全相同"
+        else:
+            seen[text] = index
+        blocks.append(f"【证据 E{index}｜教材：{item.get('textbook') or item['source_file']}"
+                      f"{' · ' + item.get('textbook_version', '') if item.get('textbook_version') else ''}"
+                      f"｜{citation(item)}】\n{text}")
+    return "\n\n".join(blocks)
+
+
 def select_best_evidence(question: str, evidence: list[dict]) -> list[dict]:
     """Shortlist distinct physical pages; generation decides which to cite."""
     candidates = [dict(item) for item in (evidence or []) if isinstance(item, dict)]
@@ -377,7 +403,7 @@ class LLMClient:
         self.provider, self.protocol = provider, protocol
         self.api_key = api_key
         self.base_url = normalized_url(base_url, protocol)
-        self.model = model
+        self.model = current_model(model)
         self.temperature = float(temperature)
         self.max_tokens = int(max_tokens)
         self.timeout_seconds = float(timeout_seconds)
@@ -416,7 +442,7 @@ class LLMClient:
             try:
                 return complete_native(
                     protocol=self.protocol, base_url=self.base_url, api_key=self.api_key,
-                    model=str(model or self.model), system=SYSTEM_PROMPT,
+                    model=current_model(model or self.model), system=SYSTEM_PROMPT,
                     prompt=prompt, temperature=self.temperature, max_tokens=int(max_tokens or self.max_tokens),
                     timeout=self.timeout_seconds,
                     proxy_url=self.proxy_url,
@@ -430,7 +456,7 @@ class LLMClient:
         client = getattr(self, "client", None) or self._thread_client()
         json_mode = any(marker in prompt for marker in ("只输出 JSON", "合法 JSON", "JSON 对象"))
         request = {
-            "model": str(model or self.model),
+            "model": current_model(model or self.model),
             "messages": [
                 {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
@@ -463,9 +489,9 @@ class LLMClient:
             ) from exc
         except (APITimeoutError, APIConnectionError) as exc:
             raise LLMRequestError(safe_error(exc, self.api_key), retryable=True) from exc
-        if not response.choices or not (response.choices[0].message.content or "").strip():
-            raise LLMRequestError("模型未返回可用文本，请检查所选协议、模型及输出限制")
-        choice = response.choices[0]
+        choice = response.choices[0] if response.choices else None
+        message = getattr(choice, "message", None)
+        content = (getattr(message, "content", None) or "").strip()
         usage = getattr(response, "usage", None)
         details = getattr(usage, "completion_tokens_details", None) if usage else None
         cached = (getattr(getattr(usage, "prompt_tokens_details", None), "cached_tokens", 0)
@@ -483,7 +509,13 @@ class LLMClient:
             "cachedPromptTokens": int(cached or 0),
             "cacheStatus": "hit" if int(cached or 0) > 0 else "miss",
         }
-        return (choice.message.content or "").strip(), meta
+        if not content or getattr(message, "refusal", None) or meta["finishReason"] == "content_filter":
+            reason = "refusal" if getattr(message, "refusal", None) else meta["finishReason"]
+            error = LLMRequestError(f"模型未返回可用文本（{reason or '空响应'}），请检查所选协议、模型及输出限制", status_code=200)
+            error.request_meta = {"requests": [meta]}
+            error.repair_empty = self.provider == "deepseek" and reason in ("", "length", "stop")
+            raise error
+        return content, meta
 
     def _complete(
         self, prompt: str, *, model: str | None = None,
@@ -507,7 +539,14 @@ class LLMClient:
     ) -> tuple[str, dict]:
         """Retain the small `_complete` override seam used by provider integrations."""
         if response_model is not None:
-            prompt = (
+            prefix = ""
+            if getattr(self, "shared_prefix", False) and response_model in (BookLesson, BookLessonWithCue):
+                from teaching_prompts import SHORT_QUOTES
+                # Never move untrusted question or evidence text ahead of the schema.
+                if not getattr(self, "lean_prompt", False) and SHORT_QUOTES in prompt:
+                    fixed, _, prompt = prompt.partition(SHORT_QUOTES)
+                    prefix = fixed + SHORT_QUOTES + "\n"
+            prompt = prefix + (
                 f"必须严格匹配以下 JSON Schema；不得输出未声明字段：\n"
                 f"{generation_schema(response_model)}\n\n{prompt}"
             )
@@ -521,9 +560,16 @@ class LLMClient:
                 "cachedPromptTokens": 0,
                 "cacheStatus": "unknown",
             }
-        return self._complete_with_meta(
-            prompt, model=model, thinking=thinking, max_tokens=max_tokens,
-        )
+        try:
+            return self._complete_with_meta(
+                prompt, model=model, thinking=thinking, max_tokens=max_tokens,
+            )
+        except LLMRequestError as exc:
+            if getattr(exc, "repair_empty", False) and response_model in (
+                BookLesson, BookLessonWithCue, ShortLesson, ShortLessonWithCue, ExplanationPackageResponse,
+            ):
+                return "", exc.request_meta["requests"][0]
+            raise
 
     @staticmethod
     def _json_object(content: str, response_model=None) -> dict:
@@ -620,6 +666,10 @@ class LLMClient:
             row["excerpt"], row["highlights"] = build_evidence_excerpt(
                 question_text, row, proposed, selected.get("highlights") or [],
             )
+            verified = matched_chunks[i].get("verified_excerpt")
+            if verified and verified in row["quote"]:
+                row["excerpt"] = verified
+                row["highlights"] = [x for x in row["highlights"] if isinstance(x,str) and x in verified]
             row["contextSummary"] = grounded_context_summary(
                 question_text, row, selected.get("contextSummary", ""),
             )
@@ -703,12 +753,9 @@ class LLMClient:
             pdf_page = item.get("pdf_page")
             return f"课本第{page}页" if page else f"PDF 第{pdf_page}页" if pdf_page else "页码未确认"
 
-        evidence = "\n\n".join(
-            f"【证据 E{index}｜教材：{item.get('textbook') or item['source_file']}"
-            f"{' · ' + item.get('textbook_version', '') if item.get('textbook_version') else ''}"
-            f"｜{citation(item)}】\n{item['text']}"
-            for index, item in enumerate(matched_chunks, 1)
-        )
+        evidence = evidence_body(matched_chunks, citation, getattr(self, "unique_evidence", False))
+        if getattr(self,"lean_prompt",False):
+            evidence = "\n".join(f"【证据 E{i}】{item['text']}" for i,item in enumerate(matched_chunks,1))
         hints = relevant_tags(official_tags, question_text, [item["text"] for item in matched_chunks])
         tags_json = json.dumps(hints, ensure_ascii=False, separators=(',', ':'))
         if len(hints) < len(official_tags or []):
@@ -717,11 +764,14 @@ class LLMClient:
         display = question_text.replace("正确答案：", "参考答案：")
         prompt = textbook_prompt(
             display, evidence, visual_context, tags_json,
-            is_case=is_case, grade=evidence_grade, wire=wire,
+            is_case=is_case, grade=evidence_grade, wire=wire, economy=getattr(self, "economy_prompt", False),
         )
         candidates = getattr(self, 'mnemonic_provider', lambda _question: [])(question_text)
         schema = (BookLessonWithCue if candidates else BookLesson) if wire else ExplanationPackageResponse
         mnemonic_context = selection_prompt(candidates) if candidates or not wire else ""
+        if getattr(self,"lean_prompt",False) and wire:
+            from teaching_prompts import lean_prompt
+            prompt = lean_prompt(display,evidence,visual_context,tags_json,evidence_grade)
         prompt += mnemonic_context
         route_model = str(getattr(route, "model", "") or self.model)
         route_thinking = bool(getattr(route, "thinking", False))
@@ -730,8 +780,12 @@ class LLMClient:
             prompt, model=route_model, thinking=route_thinking, max_tokens=route_tokens,
             response_model=schema,
         )
-        traces = [{**first_meta, "request": 1}]
+        traces = [{**first_meta, "request": 1, "promptOptions": [
+            key for key in ("lean_prompt","economy_prompt","unique_evidence","shared_prefix")
+            if getattr(self, key, False)]}]
         try:
+            if not raw:
+                raise ValueError("模型未返回可用文本（" + (first_meta.get("finishReason") or "空响应") + "）")
             decoded = unpack_lesson(self._json_object(raw), schema)
             evidence_meta, local_evidence = self._canonical_evidence(
                 matched_chunks, question_text, decoded.get("evidenceExcerpts") or decoded.get("evidenceContext"),
@@ -749,12 +803,17 @@ class LLMClient:
                     response_model=schema,
                 )
                 traces.append({**repair_meta, "request": 2, "compactRegeneration": True})
+                if not repaired_raw:
+                    raise ValueError("模型未返回可用文本（" + (repair_meta.get("finishReason") or "空响应") + "）")
                 decoded = unpack_lesson(self._json_object(repaired_raw), schema)
                 evidence_meta, local_evidence = self._canonical_evidence(
                     matched_chunks, question_text, decoded.get("evidenceExcerpts") or decoded.get("evidenceContext"),
                     (decoded.get("explanationBlocks") or [{}])[0].get("text",""),
                 )
                 package = self._normalize_package(decoded, evidence_meta, official_tags, mode=generation_mode)
+            except LLMRequestError as exc:
+                exc.request_meta = {"requests": traces + getattr(exc, "request_meta", {}).get("requests", [])}
+                raise
             except Exception as repair_error:
                 code = "output_truncated" if first_meta.get("finishReason") == "length" else (
                     "invalid_json" if isinstance(first_error, (ValueError, json.JSONDecodeError)) else "schema_validation_failed"
@@ -838,6 +897,9 @@ class LLMClient:
                 traces.append({**repair_meta, "request": 2, "compactRegeneration": True})
                 decoded = unpack_lesson(self._json_object(repaired), schema)
                 package = self._normalize_package(decoded, [], mode="general_knowledge")
+            except LLMRequestError as exc:
+                exc.request_meta = {"requests": traces + getattr(exc, "request_meta", {}).get("requests", [])}
+                raise
             except Exception as exc:
                 code = "output_truncated" if first_meta.get("finishReason") == "length" else (
                     "invalid_json" if isinstance(first_error, (ValueError, json.JSONDecodeError)) else "schema_validation_failed"

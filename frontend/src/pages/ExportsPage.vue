@@ -76,7 +76,7 @@ function onExportIssues() {
         v-if="store.exporting"
         class="mt-4 rounded-md border border-primary/30 bg-primary/5 p-3 text-sm whitespace-pre-wrap"
         role="status" aria-live="polite"
-      >{{ store.progress.stage }}{{ store.progress.total ? ` · ${store.progress.current} / ${store.progress.total}` : '…' }}
+      ><button v-if="store.cancellable" class="mr-3 text-destructive" @click="run(() => store.cancel())">取消导出</button>{{ store.progress.stage }}{{ store.progress.total ? ` · ${store.progress.current} / ${store.progress.total}` : '…' }}
 导出在后台运行，可以切换页面；完成前请保持软件运行。</pre>
       <pre
         v-if="store.resultLines.length"

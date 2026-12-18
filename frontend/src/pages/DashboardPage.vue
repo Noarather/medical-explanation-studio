@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onMounted } from "vue"
+import { computed, inject, onMounted, onUnmounted, watch } from "vue"
 import { PhWarning } from "@phosphor-icons/vue"
 import type { BridgeError } from "../lib/bridge"
 import { useDashboardStore } from "../stores/dashboard"
@@ -12,6 +12,14 @@ const toast = inject<(message: string, tone?: "default" | "success" | "destructi
 const openSettings = inject<() => void>("openSettings", () => {})
 const openJobs = inject<() => void>("openJobs", () => {})
 
+let timer: ReturnType<typeof setTimeout> | undefined
+watch(()=>jobs.jobs,()=>{
+  if (!timer && !document.hidden) timer=setTimeout(()=>{
+    timer=undefined
+    if (!document.hidden) void dashboard.refresh().catch(()=>{})
+  },2000)
+})
+onUnmounted(()=>clearTimeout(timer))
 onMounted(() => {
   dashboard.refresh().catch((error) => toast((error as BridgeError).message ?? String(error), "destructive"))
 })
@@ -27,7 +35,8 @@ function n(key: string): number | null {
 
 <template>
   <div>
-    <h1 class="mb-6 text-xl font-semibold">工作台</h1>
+    <h1 class="mb-6 text-xl font-semibold">工作台 <button class="text-sm text-primary" @click="dashboard.refresh(true)">刷新统计</button></h1>
+    <button v-if="jobs.runningJob" class="mb-4 w-full rounded border p-3 text-left" @click="openJobs()">{{jobs.runningJob.title}} · {{jobs.progressPercent}}% · {{jobs.runningJob.message}}</button>
 
     <div
       v-if="needsSetup"
@@ -48,8 +57,11 @@ function n(key: string): number | null {
     <div class="grid grid-cols-2 gap-4 lg:grid-cols-3 2xl:grid-cols-6">
       <StatCard label="教材" :value="n('libraries')" to="/library" />
       <StatCard label="题目总数" :value="n('questions')" />
+      <StatCard label="已生成" :value="n('generated')" />
+      <StatCard label="答案存疑" :value="n('doubt')" to="/review?filter=answer_doubt" />
+      <StatCard label="已批准" :value="n('approved')" to="/export" />
       <StatCard label="待生成" :value="n('waiting')" />
-      <StatCard label="待人工审核" :value="n('pending')" tone="warning" to="/review" />
+      <StatCard label="待人工审核" :value="n('pending')" tone="warning" to="/review?filter=pending" />
       <StatCard label="生成异常" :value="n('generation_failed')" tone="destructive" to="/review" />
       <StatCard label="未匹配" :value="n('unmatched')" tone="warning" to="/questions" />
       <div class="cursor-pointer" @click="openJobs()">

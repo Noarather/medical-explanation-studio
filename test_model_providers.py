@@ -209,3 +209,27 @@ def test_cloud_ocr_failure_cleans_temporary_image(tmp_path):
     with pytest.raises(RuntimeError, match="offline"):
         p._extract_page(page, 1, ocr, True)
     assert not image.exists()
+
+
+def test_flash_only_with_legacy_database_and_presets(bridge, monkeypatch):
+    import json
+    from main import resolved_config
+    b, keys = bridge
+    monkeypatch.setattr("main.CredentialStore", lambda: keys)
+    old = {"deepseek_model": "deepseek-v4-pro", "generation_hard_model": "deepseek-v4-pro",
+           "generation_hard_use_pro": "true", "generation_force_flash": "false"}
+    with DatabaseManager(b._database_path) as db:
+        for k, v in old.items():
+            db.set_setting(k, v)
+        db.set_setting("model_presets_json", json.dumps([{"name": "old", "settings": old}]))
+    settings = b.api_get()["settings"]
+    assert settings["deepseek_model"] == settings["generation_hard_model"] == "deepseek-flash"
+    assert "deepseek-v4-pro" not in settings["model_presets_json"]
+    config = resolved_config(str(Path(__file__).parent / "config.yaml"), b._database_path)
+    assert config["llm"]["model"] == config["generation"]["hard_model"] == "deepseek-flash"
+    assert not config["generation"]["hard_use_pro"] and config["generation"]["force_flash"]
+    b.api_save(old, {})
+    with DatabaseManager(b._database_path) as db:
+        assert db.get_setting("deepseek_model", "") == "deepseek-flash"
+        assert db.get_setting("generation_hard_model", "") == "deepseek-flash"
+

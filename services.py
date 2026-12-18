@@ -29,7 +29,7 @@ from importers import (
 from memory_guard import MemoryGuard
 from pdf_parser import PDFParser
 from generation_executor import (
-    AdaptiveConcurrencyController, ExplanationResult, FatalGenerationError,
+    usage_meter, BudgetReached, AdaptiveConcurrencyController, ExplanationResult, FatalGenerationError,
     generate_general_with_retry, generate_with_retry, route_generation, rerank_budget,
 )
 from llm_client import evidence_page_key, select_best_evidence
@@ -249,6 +249,11 @@ class JobControl:
     def state(self) -> str:
         job = self.database.get_job(self.job_id)
         return job.get("control", "run") if job else "cancel"
+
+    def meter(self, pending, metrics):
+        self.database.conn.execute("""INSERT INTO generation_activity(job_id,pending,metrics) VALUES(?,?,?)
+            ON CONFLICT(job_id) DO UPDATE SET pending=excluded.pending,metrics=excluded.metrics""",
+            (self.job_id,pending,json.dumps(metrics,ensure_ascii=False)))
 
     def report(self, current: int, total: int, message: str) -> None:
         """Update progress without blocking; generation drains in-flight calls first."""
@@ -734,7 +739,18 @@ class GenerationService:
                 alt = alternative_index(rows, threshold)
                 trace["gateConflict"] = True
                 trace["alternativeRank"] = alt + 1 if alt else None
-                if alt and settings.get("resolve_conflicts") and not question.get("answer_doubt"):
+                # Do not lose an eligible passage when deduplicating the winning PDF page.
+                first = candidates[0]
+                same_page = next((i for i, c in enumerate(candidates[1:4], 1)
+                                  if first.get("source_path") and first.get("pdf_page")
+                                  and evidence_page_key(c) == evidence_page_key(first)
+                                  and rows[i]["embedding"] >= threshold
+                                  and rows[i]["rerank"] > 0), None)
+                if same_page and not question.get("answer_doubt"):
+                    alt = same_page
+                    trace["alternativeRank"] = alt + 1
+                    trace["samePageRecovery"] = True
+                if alt and (same_page or settings.get("resolve_conflicts")) and not question.get("answer_doubt"):
                     candidates.insert(0, candidates.pop(alt))
                     trace["alternativeUsed"] = True
         final_limit = min(4, max(1, int(settings.get("final_top_k", 4))))
@@ -942,7 +958,9 @@ class GenerationService:
                 "completed": 0, "failed": 0, "generated": 0, "unmatched": 0,
                 "peak_concurrency": 0, "note": "未选择生成内容",
             }
-        rows = self.database.queued_questions(set_id, question_ids) if "explanation" in selected else []
+        lazy = isinstance(self.database, DatabaseManager)
+        read = self.database.queued_headers if lazy else self.database.queued_questions
+        rows = read(set_id, question_ids) if "explanation" in selected else []
         job_started = time.monotonic()
         settings = self.config.get("generation", {})
         retrieval_settings = self.config.get("retrieval", {})
@@ -956,6 +974,27 @@ class GenerationService:
         pro_gate = threading.BoundedSemaphore(
             min(8, max(1, int(settings.get("pro_concurrency", 2))))
         )
+        if settings.get("hard_model") and settings["hard_model"] != settings.get("flash_model","deepseek-flash"):
+            controller._pro = AdaptiveConcurrencyController(
+                min(target_concurrency,max(1,int(settings.get("pro_concurrency",2)))),adaptive,success_window)
+        stop = threading.Event()
+        if isinstance(control,JobControl):
+            def check_stop():
+                if stop.is_set():
+                    raise BudgetReached("停止提交，尚未发送的请求可继续")
+            controller.stop_check=check_stop
+            if controller._pro:
+                controller._pro.stop_check=check_stop
+
+        def combined():
+            snapshot=controller.snapshot()
+            if controller._pro:
+                pro=controller._pro.snapshot()
+                snapshot["active"]+=pro["active"]
+                snapshot["throttle_events"]+=pro["throttle_events"]
+                snapshot["peak"]=max(snapshot["peak"],pro["peak"],snapshot["active"])
+                snapshot["cooldown"]=max(snapshot["cooldown"],pro["cooldown"])
+            return snapshot
         route_settings = {
             **settings,
             "model": self.config.get("llm", self.config.get("deepseek", {})).get("model", "deepseek-flash"),
@@ -973,6 +1012,9 @@ class GenerationService:
             list(dict.fromkeys(int(item) for item in library_ids if int(item) > 0))
             if library_ids is not None else None
         )
+        if lazy and rows:
+            from book_relocation import refresh
+            refresh(self.database.path,selected_library_ids)
         libraries = self.database.list_libraries()
         usable_libraries = self._usable_libraries(libraries, selected_library_ids)
         if "docling" in self.config or "parser" in self.config:
@@ -997,7 +1039,8 @@ class GenerationService:
         active_tags: dict[str, list[str]] = {}
         for subject in {row["subject"] for row in rows}:
             try:
-                active_tags[subject] = [item["label"] for item in self.database.list_question_tags(set_id, subject, "active")]
+                read_tags = self.database.read_question_tags if lazy else self.database.list_question_tags
+                active_tags[subject] = [item["label"] for item in read_tags(set_id, subject, "active")]
             except (AttributeError, TypeError):
                 active_tags[subject] = []
         for row in rows:
@@ -1014,6 +1057,22 @@ class GenerationService:
             required = float(result.get("required_threshold") or match_threshold)
             return bool(chunks) and float(result.get("top_score") or 0) >= required
 
+        def unmatched_reason(result: dict) -> str:
+            required = float(result.get("required_threshold") or match_threshold)
+            top = float(result.get("top_score") or 0)
+            trace = result.get("retrieval_trace") or {}
+            if trace.get("secondSearch"):
+                reason = trace["secondSearch"].get("reason")
+                detail = {"partial_support":"引用未覆盖关键选项条件","quote_mismatch":"二次检索短引无法逐字核对", "abstained":"二次检索未找到足够支持答案的原文",
+                          "below_threshold":"二次检索没有过线片段"}.get(reason,"二次检索不可用，保留原候选")
+            elif not result.get("matched_chunks"):
+                detail = "没有召回候选片段，请检查所选教材及索引"
+            elif trace.get("gateConflict"):
+                detail = f"重排首选相似度 {top:.4f} 低于 {required:.4f}；其他片段过线，请核对候选页"
+            else:
+                detail = f"候选最高分 {top:.4f} 低于匹配阈值 {required:.4f}，请检查教材范围"
+            return "retrieval_below_threshold: " + detail
+
         def remember_general_fallback(question: dict) -> None:
             if automatic_general_fallback:
                 automatic_general_ids.append(int(question["id"]))
@@ -1021,20 +1080,37 @@ class GenerationService:
         def progress(message: str = "") -> None:
             if not control:
                 return
-            snapshot = controller.snapshot()
+            snapshot = combined()
             detail = (
                 f"{message} · 并发 {snapshot['active']}/{snapshot['limit']} · "
                 f"已生成 {stats['generated']} · 未匹配/缺教材 {stats['unmatched']} · 失败 {stats['failed']}"
             ).strip(" ·")
+            tokens, cost, _ = usage_meter(settings,performance,stats["rerankTokens"])
+            elapsed = max(.01,time.monotonic()-job_started)
+            rate = stats["completed"]*60/elapsed
+            if rate:
+                detail += f" · {rate:.1f}题/分钟 · 约剩{(total-stats['completed'])/rate:.1f}分钟"
+            detail += f" · {tokens:,} Token（重排 {stats['rerankTokens']:,}）· 重排复用 {performance['rerank_reuses']} · 限流 {snapshot['throttle_events']}"
+            if cost is not None:
+                detail += f" · 估算 ¥{cost:.4f}"
+            if snapshot.get("cooldown"):
+                detail += f" · 等待 {snapshot['cooldown']}秒"
+            if isinstance(control,JobControl):
+                control.meter(len(pending),dict(tokens=tokens,estimatedCost=cost,rate=round(rate,1),
+                    rerankTokens=stats["rerankTokens"],inputTokens=performance["prompt_tokens"],
+                    outputTokens=performance["completion_tokens"],cacheInput=performance["cached_prompt_tokens"],
+                    vectorReuse=performance["vector_reuses"],rankReuse=performance["rerank_reuses"],
+                    errors=performance["error_codes"],**snapshot))
             control.report(stats["completed"], total, detail)
 
         def save_future(future: Future) -> None:
             nonlocal fatal_error
             try:
                 outcome: ExplanationResult = future.result()
-            except FutureCancelledError:
+            except (FutureCancelledError,BudgetReached):
                 return
             except FatalGenerationError as exc:
+                stop.set()
                 fatal_error = fatal_error or exc
                 return
             except Exception as exc:
@@ -1043,7 +1119,7 @@ class GenerationService:
             _record_usage(performance, outcome)
             if not retrieval_meets_threshold(outcome.retrieval):
                 self.database.save_generation_failure(
-                    outcome.question["id"], "unmatched", "retrieval_below_threshold: 相似度未达到当前匹配阈值",
+                    outcome.question["id"], "unmatched", unmatched_reason(outcome.retrieval),
                     score=outcome.retrieval.get("top_score") or 0,
                     evidence=outcome.retrieval.get("matched_chunks") or [],
                 )
@@ -1053,7 +1129,7 @@ class GenerationService:
             elif outcome.error:
                 attempt_meta = {
                     "errorCode": outcome.error_code or outcome.error_kind,
-                    "requestCount": outcome.attempts,
+                    "requestCount": max(outcome.attempts, len(outcome.generation_trace or [])),
                     "modelFallback": outcome.model_fallback,
                     "httpStatus": outcome.http_status,
                     "route": outcome.route.as_dict() if outcome.route else {},
@@ -1154,14 +1230,40 @@ class GenerationService:
 
         def drain_all() -> None:
             while pending:
-                collect_done(block=True)
+                if isinstance(control,JobControl) and control.state() != "run":
+                    stop.set()
+                if isinstance(control,JobControl) and usage_meter(settings,performance,stats["rerankTokens"])[2]:
+                    stop.set()
+                collect_done(block=False)
+            if not fatal_error and isinstance(control,JobControl) and stats["completed"] < total:
+                if control.state()=="cancel":
+                    raise CancelledError("任务已取消")
+                if control.state()=="pause":
+                    raise BudgetReached("已暂停。继续将只处理未完成题。")
+                if usage_meter(settings,performance,stats["rerankTokens"])[2]:
+                    raise BudgetReached("本轮预算已到。已保存完成题，继续将重新计量。")
 
         def settle_control() -> None:
+            if pending:
+                for ready in [f for f in pending if f.done()]:
+                    pending.pop(ready)
+                    save_future(ready)
+            if stats["completed"] < total and usage_meter(settings,performance,stats["rerankTokens"])[2]:
+                stop.set()
+                cancel_unstarted()
+                drain_all()
+                if fatal_error:
+                    raise fatal_error
+                if stats["completed"] < total:
+                    tokens,cost,_ = usage_meter(settings,performance,stats["rerankTokens"])
+                    raise BudgetReached(f"本轮预算已到，已用 {tokens:,} Token。已保存完成题，继续将重新计量。")
             if not control:
                 return
             state = control.state()
             if state == "run":
                 return
+            if isinstance(control,JobControl):
+                stop.set()
             if state == "cancel":
                 cancel_unstarted()
             # Preserve results from requests already sent to the paid provider.
@@ -1170,6 +1272,7 @@ class GenerationService:
             if state == "cancel":
                 raise CancelledError("任务已取消")
             control.checkpoint()
+            stop.clear()
 
         def embed_batch(batch: list[dict]) -> dict[tuple[str, str], tuple[list[float] | None, str]]:
             unique: dict[tuple[str, str], str] = {}
@@ -1185,7 +1288,8 @@ class GenerationService:
             cached = {}
             store = self.requests_cache
             dim = getattr(self.embedding_client, "dimension", None) or self.config.get("dashscope", {}).get("dimension")
-            fingerprints = {k: digest(store.space, "query", k) for k in unique} if store.path and dim else {}
+            # Only the query is embedded. Retrieval and rankings remain subject scoped.
+            fingerprints = {k: digest(store.space, "query-text", k[1]) for k in unique} if store.path and dim else {}
             for key in list(unique):
                 if key in vector_cache:
                     cached[key] = (vector_cache[key], "")
@@ -1193,6 +1297,10 @@ class GenerationService:
                     del unique[key]
                 elif fingerprints:
                     saved = store.get(fingerprints[key], int(dim))
+                    if saved is None:
+                        saved = store.get(digest(store.space, "query", key), int(dim))
+                        if saved is not None:
+                            store.put(fingerprints[key], saved)
                     if saved is not None:
                         cached[key] = (saved, "")
                         del unique[key]
@@ -1235,6 +1343,10 @@ class GenerationService:
                     break
                 batch = rows[cursor:cursor + 10]
                 cursor += len(batch)
+                if lazy:
+                    batch = self.database.queued_questions(set_id,[row["id"] for row in batch])
+                    for row in batch:
+                        row["official_tags"] = active_tags.get(row["subject"], [])
                 viable: list[dict] = []
                 for question in batch:
                     self.memory.check(f"题目 {question['external_id']}")
@@ -1286,6 +1398,9 @@ class GenerationService:
                     if result is None:
                         if reuse_saved_evidence:
                             saved = list(question.get("evidence") or [])
+                            if lazy:
+                                from book_relocation import resolve_evidence
+                                resolve_evidence(self.database.conn,saved)
                             result = {
                                 "matched_chunks": saved,
                                 "top_score": float(question.get("match_score") or max(
@@ -1323,6 +1438,10 @@ class GenerationService:
                                 searched_library_ids.update(
                                     int(item) for item in result.get("searched_library_ids") or []
                                 )
+                                if lazy and not retrieval_meets_threshold(result):
+                                    from second_search import recover
+                                    result = recover(self,question,result,query_vectors[0][2],
+                                                     query_vectors[0][1],performance,settle_control)
                                 retrieval_cache[key] = result
                                 if len(retrieval_cache) > 512:
                                     retrieval_cache.popitem(last=False)
@@ -1332,7 +1451,13 @@ class GenerationService:
                                 if info.get("parentChild") and info.get("succeeded") and not info.get("cacheHit"):
                                     performance["parent_chars"] += info["parentChars"]
                                     performance["child_chars"] += info["childChars"]
+                            except (CancelledError, BudgetReached, MemoryError):
+                                raise
                             except Exception as exc:
+                                from provider_errors import is_billing_error
+                                if is_billing_error(exc) or getattr(exc,"fatal_global",False):
+                                    fatal_error = exc
+                                    break
                                 self.database.save_generated_result(
                                     question["id"], "error", "", 0, "", [], str(exc),
                                 )
@@ -1353,7 +1478,7 @@ class GenerationService:
                                 stats["rerankTokens"] += max(0, int(trace.get("tokens") or 0))
                         self.database.save_generated_result(
                             question["id"], "unmatched", "", result["top_score"], "",
-                            result["matched_chunks"], "retrieval_below_threshold: 相似度未达到阈值",
+                            result["matched_chunks"], unmatched_reason(result),
                         )
                         stats["unmatched"] += 1
                         stats["processed"] += 1
@@ -1371,12 +1496,12 @@ class GenerationService:
                             stats["rerankSucceeded"] += int(bool(trace.get("succeeded")))
                             stats["rerankDegraded"] += int(bool(trace.get("degraded")))
                             stats["rerankTokens"] += max(0, int(trace.get("tokens") or 0))
-                    result["evidence_grade"] = classify_evidence_grade(question, result, match_threshold)
+                    result["evidence_grade"] = "B" if trace.get("secondSearch", {}).get("accepted") else classify_evidence_grade(question, result, match_threshold)
                     result = {**result, "matched_chunks": select_best_evidence(
                         question["prompt_text"], result.get("matched_chunks") or [],
                     )}
                     for item in result["matched_chunks"]:
-                        if item.get("chunk_id") and item.get("text") and not item.get("quote"):
+                        if item.get("chunk_id") and item.get("text") and not item.get("quote") and not item.get("verified_excerpt"):
                             stem = str((question.get("raw") or {}).get("question") or "")
                             parent = trace.get("parentChild") and trace.get("succeeded")
                             overlap = retrieval_settings.get("chunk_overlap",50)
@@ -1401,9 +1526,15 @@ class GenerationService:
                         settle_control()
                     if fatal_error:
                         break
+                    settle_control()
+                    if fatal_error:
+                        break
                     route = route_generation(question, result, route_settings)
                     route_key = "pro_thinking" if route.model != route.fallback_model else "flash_thinking" if route.thinking else "flash"
                     route_counts[route_key] += 1
+                    if isinstance(control,JobControl):
+                        control.meter(len(pending)+1,{"stage":"submitting"})
+                        control.database.conn.commit()
                     future = executor.submit(
                         generate_with_retry, self.llm_client, question, result, controller,
                         max_retries, route=route, pro_gate=pro_gate,
@@ -1411,15 +1542,16 @@ class GenerationService:
                     pending[future] = (question, result)
                     progress(f"生成中：{question['external_id']}")
 
-                # Persist already completed requests while the next embedding batch is prepared.
-                collect_done()
+                # Poll completed calls without delaying preparation of the next batch.
+                if cursor < total:
+                    settle_control()
 
             if fatal_error:
                 cancel_unstarted()
             drain_all()
             if fatal_error:
                 raise fatal_error
-        except CancelledError:
+        except (CancelledError, BudgetReached):
             cancel_unstarted()
             drain_all()
             raise
@@ -1457,7 +1589,7 @@ class GenerationService:
                     else:
                         study_points_stats["failed"] += 1
 
-        snapshot = controller.snapshot()
+        snapshot = combined()
         automatic_result = {
             "generated": 0, "failed": 0, "peak_concurrency": 0, "throttle_events": 0,
         }
@@ -1577,7 +1709,7 @@ class GenerationService:
                         evidence=outcome.question.get("evidence") or [],
                         attempt_meta={
                             "errorCode": outcome.error_code or outcome.error_kind,
-                            "requestCount": outcome.attempts,
+                            "requestCount": max(outcome.attempts, len(outcome.generation_trace or [])),
                             "httpStatus": outcome.http_status,
                         },
                     )
@@ -2012,97 +2144,9 @@ class ExportService:
             Path(temp_name).unlink(missing_ok=True)
 
     def export(self, set_id: str, output_dir: str | Path, split_by_subject: bool = False, *, progress=None) -> dict[str, object]:
-        progress = progress or (lambda *_: None)
-        set_row = next((item for item in self.database.list_question_sets() if item["id"] == set_id), None)
-        if not set_row:
-            raise ValueError("题目集不存在")
-        rows = self.database.approved_questions(set_id)
-        if not rows:
-            raise ValueError("该题目集还没有已批准题目")
-        safe_name = re.sub(r"[<>:\"/\\|?*]+", "_", set_row["name"]).strip() or "题目集"
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-        json_path = Path(output_dir) / f"{safe_name}-{stamp}-v2.json"
-        xlsx_path = Path(output_dir) / f"{safe_name}-{stamp}-v2.xlsx"
-        map_path = Path(output_dir) / f"{safe_name}-{stamp}-解析映射.json"
-        full_rows = []
-        mapping = {}
-        banks = {str(json.loads(row["raw_json"]).get("bank") or "").strip() for row in rows} - {""}
-        if len(banks) > 1:
-            raise ValueError("一个 v2 文件只能包含一个题库；当前题目集混有多个 bank")
-        bank = next(iter(banks), "school")
-        for row_index,row in enumerate(rows,1):
-            if row_index == 1 or row_index % 50 == 0 or row_index == len(rows):
-                progress('整理题目和引用',row_index,len(rows))
-            raw = json.loads(row["raw_json"])
-            evidence = json.loads(row["evidence_json"] or "[]")
-            raw["bank"] = raw.get("bank") or bank
-            raw["explanation"] = row["explanation"]
-            raw["explanationMeta"] = {**(raw.get("explanationMeta") or {}),
-                "mode": row["generation_mode"], "score": row["match_score"],
-                "evidence": evidence, "reviewedAt": row["reviewed_at"],}
-            raw = normalize_question_v2(raw)
-            full_rows.append(raw)
-            mapping[row["external_id"]] = {
-                "explanation": raw["explanation"], "mode": row["generation_mode"],
-                "score": row["match_score"], "evidence": raw["explanationMeta"]["evidence"],
-            }
-        if split_by_subject:
-            stamp_files: list[str] = []
-            by_subject: dict[str, list[dict]] = {}
-            for row in full_rows:
-                by_subject.setdefault(str(row.get("subject") or "未分类"), []).append(row)
-            for subject in sorted(by_subject):
-                safe_subject = re.sub(r"[<>:\"/\\|?*]+", "_", subject).strip() or "未分类"
-                subject_rows = by_subject[subject]
-                catalog = self.database.list_question_tags(set_id, subject)
-                envelope = make_envelope(subject_rows, name=f"{set_row['name']}-{subject}", bank=bank, source="med-explain", tag_catalog=[{
-                    "subject":item["subject"], "label":item["label"], "aliases":item.get("aliases",[]),
-                    "status":item["status"], "usageCount":item["usage_count"], "mergedInto":item.get("merged_into","")
-                } for item in catalog])
-                json_path = Path(output_dir) / f"{safe_name}-{safe_subject}-{stamp}-v2.json"
-                xlsx_path = Path(output_dir) / f"{safe_name}-{safe_subject}-{stamp}-v2.xlsx"
-                progress('写入 JSON：'+subject,0,len(subject_rows))
-                self._atomic_json(json_path, envelope)
-                xlsx_path.parent.mkdir(parents=True, exist_ok=True)
-                temp_xlsx = xlsx_path.with_suffix(".tmp.xlsx")
-                try:
-                    write_xlsx_v2(temp_xlsx, envelope, normalized=True, progress=progress); os.replace(temp_xlsx, xlsx_path)
-                finally:
-                    temp_xlsx.unlink(missing_ok=True)
-                self.database.add_export_record(set_id, "json_v2", str(json_path), len(subject_rows))
-                self.database.add_export_record(set_id, "xlsx_v2", str(xlsx_path), len(subject_rows))
-                stamp_files.extend([str(json_path), str(xlsx_path)])
-            self._atomic_json(map_path, mapping)
-            self.database.add_export_record(set_id, "mapping", str(map_path), len(full_rows))
-            return {"files": stamp_files, "mapping": str(map_path)}
-        catalog = self.database.list_question_tags(set_id)
-        envelope = make_envelope(full_rows, name=set_row["name"], bank=bank, source="med-explain", tag_catalog=[{
-            "subject":item["subject"], "label":item["label"], "aliases":item.get("aliases",[]),
-            "status":item["status"], "usageCount":item["usage_count"], "mergedInto":item.get("merged_into","")
-        } for item in catalog])
-        progress('写入 JSON',0,len(rows))
-        self._atomic_json(json_path, envelope)
-        xlsx_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_xlsx = xlsx_path.with_suffix(".tmp.xlsx")
-        try:
-            write_xlsx_v2(temp_xlsx, envelope, normalized=True, progress=progress); os.replace(temp_xlsx, xlsx_path)
-        finally:
-            temp_xlsx.unlink(missing_ok=True)
-        progress('写入解析映射',len(rows),len(rows))
-        self._atomic_json(map_path, mapping)
-        self.database.add_export_record(set_id, "json_v2", str(json_path), len(rows))
-        self.database.add_export_record(set_id, "xlsx_v2", str(xlsx_path), len(rows))
-        self.database.add_export_record(set_id, "mapping", str(map_path), len(rows))
-        return {"full": str(json_path), "json":str(json_path), "xlsx":str(xlsx_path), "mapping": str(map_path)}
+        from stream_export import full
+        return full(self.database, set_id, output_dir, split_by_subject, progress)
 
-    def export_issues(self, set_id: str, output_dir: str | Path) -> str:
-        rows = self.database.list_imported_questions(set_id, limit=100000)
-        issues = [row for row in rows if row["pipeline_status"] in {"unmatched", "no_library", "error"}]
-        path = Path(output_dir) / f"问题报告-{datetime.now().strftime('%Y%m%d-%H%M%S')}.csv"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", newline="", encoding="utf-8-sig") as handle:
-            writer = csv.writer(handle)
-            writer.writerow(["题目ID", "学科", "处理状态", "匹配分数"])
-            for row in issues:
-                writer.writerow([row["external_id"], row["subject"], row["pipeline_status"], row["match_score"]])
-        return str(path)
+    def export_issues(self, set_id: str, output_dir: str | Path, *, progress=None) -> str:
+        from stream_export import issues
+        return issues(self.database, set_id, output_dir, progress)

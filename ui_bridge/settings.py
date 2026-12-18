@@ -9,7 +9,7 @@ import uuid
 from PySide6.QtCore import Signal
 
 from credentials import CredentialStore
-from model_config import MODEL_SETTINGS_DEFAULTS, PROVIDERS, normalized_url, select_model, safe_error, require_key_for_new_endpoint
+from model_config import current_model, normalize_models, MODEL_SETTINGS_DEFAULTS, PROVIDERS, normalized_url, select_model, safe_error, require_key_for_new_endpoint
 from db_manager import DatabaseManager
 from ui_bridge.protocol import BridgeBase
 
@@ -28,6 +28,12 @@ SETTINGS_DEFAULTS: dict[str, str] = {
     "rerank_timeout_seconds": "30",
     "batch_process_size": "50",
     "generation_concurrency": "8",
+    "generation_lean_prompt": "false",
+    "generation_token_budget": "0",
+    "generation_cost_budget": "0",
+    "generation_input_price": "0",
+    "generation_output_price": "0",
+    "generation_rank_price": "0",
     "generation_adaptive_concurrency": "true",
     "generation_smart_routing": "true",
     "generation_compact_output": "true",
@@ -36,11 +42,16 @@ SETTINGS_DEFAULTS: dict[str, str] = {
     "rerank_dynamic": "false",
     "request_cache": "true",
     "dense_books": "false",
+    "second_search": "true",
+    "rewrite_first": "false",
+    "generation_economy_prompt": "false",
+    "generation_shared_prefix": "false",
+    "generation_unique_evidence": "false",
     "resolve_conflicts": "false",
     "parent_child": "false",
     "generation_hard_use_pro": "true",
     "generation_force_flash": "false",
-    "generation_hard_model": "deepseek-v4-pro",
+    "generation_hard_model": "deepseek-flash",
     "generation_pro_concurrency": "2",
     "automatic_general_fallback": "false",
 }
@@ -52,6 +63,14 @@ class SettingsBridge(BridgeBase):
     def __init__(self, database_path: str, parent=None) -> None:
         super().__init__(parent)
         self._database_path = database_path
+
+    def api_cache_stats(self) -> dict:
+        from rag_runtime import cache_info
+        return cache_info(self._database_path)
+
+    def api_cache_clear(self) -> dict:
+        from rag_runtime import cache_info
+        return cache_info(self._database_path, clear=True)
 
     def api_build_info(self) -> dict:
         from build_metadata import build_info
@@ -90,7 +109,7 @@ class SettingsBridge(BridgeBase):
         settings["ocr_model"] = effective_ocr_model(settings["ocr_model"])
         store = CredentialStore()
         return {
-            "settings": settings,
+            "settings": normalize_models(settings),
             "credentials": {provider: store.configured(provider) for provider in (*PROVIDERS, "dashscope")},
         }
 
@@ -101,7 +120,10 @@ class SettingsBridge(BridgeBase):
             raise ValueError("bad_provider: 不支持的密钥服务")
         store = CredentialStore()
         before = self.api_get()["settings"]
-        merged = {**before, **(settings or {})}
+        merged = normalize_models({**before, **(settings or {})})
+        if float(merged.get("generation_cost_budget") or 0) and any(
+                not float(merged.get("generation_"+k+"_price") or 0) for k in ("input","output","rank")):
+            raise ValueError("设置费用预算需先填写输入、输出和重排参考单价")
         for provider in (*PROVIDERS, "dashscope"):
             supplied = str((credentials or {}).get(provider, "")).strip()
             if store.configured(provider):
@@ -117,12 +139,18 @@ class SettingsBridge(BridgeBase):
             if value:
                 store.set(provider, value)
         with DatabaseManager(self._database_path) as database:
-            for key, value in (settings or {}).items():
-                database.set_setting(key, str(value))
+            for key in settings or {}:
+                database.set_setting(key, str(merged[key]))
         return {"saved": True}
 
     @staticmethod
     def _validate_keys(settings: dict | None) -> None:
+        import math
+        for key in ("generation_token_budget","generation_cost_budget","generation_input_price","generation_output_price","generation_rank_price"):
+            if key in (settings or {}):
+                value = float(settings[key] or 0)
+                if not math.isfinite(value) or not 0 <= value <= 1e12:
+                    raise ValueError("预算和单价须为非负有限数")
         unknown = sorted(set(settings or {}) - set(SETTINGS_DEFAULTS))
         if unknown:
             raise ValueError(f"bad_settings: 未知设置键 {', '.join(unknown)}")
@@ -215,6 +243,7 @@ class SettingsBridge(BridgeBase):
                     response.raise_for_status()
                 data=response.json().get('data',[])
                 models=sorted({r['id'] for r in data[:1000] if isinstance(r,dict) and isinstance(r.get('id'),str) and 0<len(r['id'])<=200 and not any(c in r['id'] for c in '\r\n')})
+                models = sorted({current_model(name) for name in models})
                 if not models:raise ValueError('服务未提供模型列表，可继续手工填写模型 ID')
                 result.update(ok=True,models=models,message=f'已读取 {len(models)} 个模型，可选择或手工输入')
             except Exception as exc:

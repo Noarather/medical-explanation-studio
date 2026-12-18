@@ -55,7 +55,7 @@ describe("review store", () => {
     invokeMock.mockResolvedValueOnce(DETAIL)
     const store = useReviewStore()
     await store.open(7)
-    expect(invokeMock).toHaveBeenCalledWith("review", "open", { question_pk: 7 })
+    expect(invokeMock).toHaveBeenCalledWith("review", "open", { question_pk: 7, readonly:true })
     expect(store.currentId).toBe(7)
     expect(store.blocks).toHaveLength(1)
     expect(store.fields.tags).toEqual(["休克"])
@@ -218,4 +218,31 @@ describe("review store", () => {
       payload: { set_id: "s1", include_approved: true },
     })
   })
+})
+
+it("快速切题时晚到的详情不覆盖当前题",async()=>{
+  setActivePinia(createPinia())
+  invokeMock.mockReset()
+  const store=useReviewStore()
+  let finish!:(value:unknown)=>void
+  invokeMock.mockReturnValueOnce(new Promise(resolve=>{finish=resolve})).mockResolvedValueOnce({...DETAIL,id:8})
+  const old=store.open(7)
+  await store.open(8)
+  finish(DETAIL)
+  await old
+  expect(store.currentId).toBe(8)
+})
+it("预加载只读，缓存命中不重复读取详情",async()=>{
+  setActivePinia(createPinia())
+  invokeMock.mockReset()
+  const store=useReviewStore()
+  store.rows=[LIST_ROW,{...LIST_ROW,id:8}]
+  store.currentId=7
+  invokeMock.mockResolvedValueOnce({rows:[{...DETAIL,id:8}]})
+  await store.preload(7,0)
+  await store.open(8)
+  expect(store.currentId).toBe(8)
+  expect(invokeMock).toHaveBeenCalledTimes(1)
+  store.invalidate()
+  expect(store.previews).toEqual({})
 })

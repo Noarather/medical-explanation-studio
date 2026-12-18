@@ -1,3 +1,4 @@
+import { nextTick } from "vue"
 import { defineStore } from "pinia"
 import { invoke } from "../lib/bridge"
 import type { EditorBlock } from "../lib/blocks"
@@ -27,6 +28,8 @@ export const useReviewStore = defineStore("review", {
     page: 0,
     pageSize: 200,
     listLoading: false,
+    listSeq: 0, openSeq: 0, cacheSeq: 0, summarySeq: 0, acting: false,
+    previews: {} as Record<number,string>,
     currentId: null as number | null,
     detail: null as Record<string, any> | null,
     blocks: [] as EditorBlock[],
@@ -51,14 +54,43 @@ export const useReviewStore = defineStore("review", {
   },
   actions: {
     async init() {
+      const filter = new URLSearchParams(window.location.hash.split("?")[1] || window.location.search).get("filter")
+      if (!this.dirty && (filter==="answer_doubt" || filter==="pending")) {
+        this.reviewStatus = filter==="pending" ? "pending" : ""
+        this.pipelineStatus = filter==="pending" ? "generated" : "answer_doubt"
+        this.setId = ""; this.search = ""; this.page = 0; this.clearSelection()
+      }
       const options = await invoke<{ sets: { id: string; name: string; question_count: number }[] }>(
         "imports", "list_sets")
       this.sets = options.sets
-      await this.runAutomatic()
-      await this.load()
+      await Promise.all([this.summary(), this.load(this.dirty ? null : this.currentId)])
+    },
+    async summary() {
+      const seq = ++this.summarySeq
+      const value = await invoke<typeof this.automatic>("review", "summary", {set_id:this.setId})
+      if (seq === this.summarySeq && value?.enabled !== undefined) this.automatic = value
+    },
+    invalidate() {
+      this.cacheSeq++
+      this.previews = {}
+    },
+    async preload(id: number, seq: number) {
+      const i = this.rows.findIndex(r => r.id === id)
+      if (i < 0 || seq !== this.cacheSeq || id !== this.currentId) return
+      const ids = [i+1,i+2,i-1].map(n=>this.rows[n]?.id).filter(n=>n && !this.previews[n])
+      if (!ids.length) return
+      const result = await invoke<{rows:Record<string,any>[]}>("review","prefetch",{question_pks:ids})
+      if (seq !== this.cacheSeq || id !== this.currentId) return
+      for (const row of result.rows) this.previews[row.id] = JSON.stringify(row)
+      const keep = this.rows.slice(Math.max(i-3,0),i+7).map(r=>r.id)
+      let size = 0
+      for (const key of Object.keys(this.previews).map(Number)) {
+        if (!keep.includes(key) || (size += this.previews[key].length*2) > 20*1024*1024) delete this.previews[key]
+      }
     },
     async runAutomatic(enabled?: boolean) {
       if (this.automaticBusy) return
+      this.summarySeq++
       this.automaticBusy = true
       try {
         this.automatic = await invoke("review", "auto_review", {
@@ -67,6 +99,9 @@ export const useReviewStore = defineStore("review", {
       } finally { this.automaticBusy = false }
     },
     async load(preferredId: number | null = null) {
+      this.invalidate()
+      const seq = ++this.listSeq
+      this.openSeq++
       this.listLoading = true
       try {
         const response = await invoke<{ rows: ReviewListRow[]; total: number }>("review", "list", {
@@ -74,15 +109,17 @@ export const useReviewStore = defineStore("review", {
           pipeline_status: this.pipelineStatus, search: this.search,
           limit: this.pageSize, offset: this.page * this.pageSize,
         })
+        if (seq !== this.listSeq) return
         this.rows = response.rows
         this.total = response.total
+        if (this.dirty) return
         if (preferredId !== null && this.rows.some((row) => row.id === preferredId)) {
           await this.open(preferredId)
         } else if (this.currentId !== null && !this.rows.some((row) => row.id === this.currentId)) {
           this.clearCurrent()
         }
       } finally {
-        this.listLoading = false
+        if (seq === this.listSeq) this.listLoading = false
       }
     },
     async applyFilters() {
@@ -96,6 +133,7 @@ export const useReviewStore = defineStore("review", {
       await this.load()
     },
     clearCurrent() {
+      this.openSeq++
       this.currentId = null
       this.detail = null
       this.blocks = []
@@ -105,7 +143,11 @@ export const useReviewStore = defineStore("review", {
       this.selectedEvidenceIndex = 0
     },
     async open(questionPk: number) {
-      const detail = await invoke<Record<string, any>>("review", "open", { question_pk: questionPk })
+      if (this.saving) return
+      const seq = ++this.openSeq
+      const preview = this.previews[questionPk]
+      const detail = preview ? JSON.parse(preview) : await invoke<Record<string, any>>("review", "open", { question_pk: questionPk, readonly:true })
+      if (seq !== this.openSeq || this.dirty) return
       this.currentId = questionPk
       this.detail = detail
       const raw = detail.raw ?? {}
@@ -123,6 +165,13 @@ export const useReviewStore = defineStore("review", {
       this.subject = detail.subject ?? ""
       this.dirty = false
       this.selectedEvidenceIndex = 0
+      await nextTick()
+      if (seq !== this.openSeq) return
+      const epoch = this.cacheSeq
+      setTimeout(() => {
+        if (seq !== this.openSeq) return
+        void this.preload(questionPk,epoch).catch(()=>{})
+      }, 0)
     },
     markDirty() {
       this.dirty = true
@@ -156,19 +205,31 @@ export const useReviewStore = defineStore("review", {
     },
     async review(action: "approved" | "rejected") {
       if (this.currentId === null) return
-      if (this.dirty) await this.save()
+      if (this.acting || this.saving) return
+      this.acting = true
+      try {
       const finishedId = this.currentId
+      if (this.dirty) await this.save()
+      if (this.currentId !== finishedId) return
       await invoke("review", "review", {
         question_pk: finishedId, action, explanation: this.currentExplanation(),
       })
       await this.advanceAfterAction(finishedId)
-      await this.runAutomatic()
+      await this.summary()
+      } finally { this.acting = false }
     },
     async advanceAfterAction(finishedId: number) {
       const index = this.rows.findIndex((row) => row.id === finishedId)
       const next = this.rows[index + 1] ?? this.rows[index - 1] ?? null
       this.clearCurrent()
-      await this.load()
+      if (next && this.previews[next.id]) {
+        await this.open(next.id)
+        await this.load()
+        if (this.currentId) {
+          void this.preload(this.currentId,this.cacheSeq).catch(()=>{})
+          return
+        }
+      } else await this.load()
       if (next && this.rows.some((row) => row.id === next.id)) {
         await this.open(next.id)
       } else if (this.rows.length) {
@@ -183,7 +244,7 @@ export const useReviewStore = defineStore("review", {
         this.page = 0
         this.clearSelection()
         this.clearCurrent()
-        await this.runAutomatic()
+        await this.summary()
         await this.load()
         return result
       } finally { this.approvingAll = false }

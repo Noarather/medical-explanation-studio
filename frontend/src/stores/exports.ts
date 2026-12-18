@@ -17,12 +17,18 @@ export const useExportsStore = defineStore("exports", {
     setId: "",
     outputDir: "",
     split: false,
-    exporting: false,
+    exporting: false, token:"", cancellable:false,
     progress: { stage: "", current: 0, total: 0 },
     resultLines: [] as string[],
     history: [] as ExportRecord[],
   }),
   actions: {
+    async cancel() {
+      if (!this.token || !this.cancellable) return
+      await invoke("exports","cancel",{token:this.token})
+      this.cancellable=false
+      this.progress.stage="正在取消"
+    },
     async runExport(mode: "full" | "incremental" | "issues") {
       if (this.exporting) throw { code: "export_busy", message: "导出正在进行，请等待完成" }
       this.exporting = true
@@ -31,14 +37,16 @@ export const useExportsStore = defineStore("exports", {
         const { token } = await invoke<{token:string}>("exports", "start", {
           mode, set_id: this.setId, output_dir: this.outputDir, split_by_subject: this.split,
         })
+        this.token=token
         for (;;) {
-          const task = await invoke<{status:string;stage:string;current:number;total:number;message?:string;result?:Record<string,any>}>("exports", "status", { token })
+          const task = await invoke<{status:string;cancellable:boolean;stage:string;current:number;total:number;message?:string;result?:Record<string,any>}>("exports", "status", { token })
+          this.cancellable=task.cancellable
           this.progress = { stage: task.stage, current: task.current, total: task.total }
           if (task.status === "completed") { this.progress.stage = "导出完成"; return task.result! }
           if (task.status === "failed" || task.status === "cancelled") throw {code:"export_failed",message:task.message || "导出失败"}
           await new Promise(resolve => setTimeout(resolve, 400))
         }
-      } finally { this.exporting = false }
+      } finally { this.exporting = false; this.token=""; this.cancellable=false }
     },
     async exportIncremental() {
         const result = await this.runExport("incremental")

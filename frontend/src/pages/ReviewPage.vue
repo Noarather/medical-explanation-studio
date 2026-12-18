@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onMounted, ref, watch } from "vue"
+import { computed, inject, onMounted, onUnmounted, ref, watch } from "vue"
 import { PhArrowClockwise, PhCheck, PhFloppyDisk, PhMagnifyingGlass, PhX } from "@phosphor-icons/vue"
 import { invoke, type BridgeError } from "../lib/bridge"
 import { useReviewStore } from "../stores/review"
@@ -15,8 +15,12 @@ const toast = inject<(message: string, tone?: "default" | "success" | "destructi
 const openJobs = inject<() => void>("openJobs", () => {})
 
 onMounted(() => { store.init().catch((error) => toast((error as BridgeError).message ?? String(error), "destructive")) })
+watch(()=>store.detail, detail=>{
+  if (detail && store.currentId) void invoke("review","mark_viewed",{question_pk:store.currentId}).catch(error=>toast(error.message,"destructive"))
+},{flush:"post"})
 watch(() => jobs.jobs.map((job) => `${job.id}:${job.status}`).join("|"), (current, previous) => {
   if (current === previous) return
+  store.invalidate()
   const before = new Set((previous || "").split("|"))
   if (jobs.jobs.some(j => j.job_type === "answer_check" && ["completed","failed","cancelled"].includes(j.status)
     && !before.has(j.id + ":" + j.status)) && !store.dirty) {
@@ -26,7 +30,7 @@ watch(() => jobs.jobs.map((job) => `${job.id}:${job.status}`).join("|"), (curren
   if (!previous) return
   if (jobs.jobs.some((job) => ["completed", "failed", "cancelled"].includes(job.status)
     && [...before].some((state) => state.startsWith(`${job.id}:`) && state !== `${job.id}:${job.status}`))) {
-    run(async () => { if (!store.dirty) { await store.runAutomatic(); await store.load() } })
+    run(async () => { if (!store.dirty) { await store.summary(); await store.load() } })
   }
 })
 
@@ -61,7 +65,7 @@ const statusLabel = computed({
 })
 
 const raw = computed(() => store.raw)
-const canApprove = computed(() => store.currentId !== null)
+const canApprove = computed(() => store.currentId !== null && !store.acting && !store.saving)
 const checking = ref(false)
 const check = computed(() => store.detail?.answerCheck)
 const checkLabels: Record<string,string> = {
@@ -137,7 +141,24 @@ function confirmLeaveDirty(next: () => void) {
   }
 }
 
+function shortcut(e: KeyboardEvent) {
+  if (e.repeat || store.saving || store.acting || (e.target as Element)?.closest?.("input,textarea,select,button,[contenteditable],[role=dialog]") || document.querySelector("[role=dialog],dialog[open]")) return
+  const i = store.rows.findIndex(r=>r.id===store.currentId)
+  if (i < 0) return
+  if (e.ctrlKey && e.key === "Enter" && canApprove.value) run(()=>store.review("approved"))
+  else if (e.ctrlKey && e.key.toLowerCase() === "s" && store.dirty) run(()=>store.save())
+  else if (e.ctrlKey && e.key === "Delete") onReject()
+  else if (["ArrowDown","ArrowUp"].includes(e.key)) {
+    const row = store.rows[i+(e.key==="ArrowDown"?1:-1)]
+    if (row) onOpen(row.id)
+  } else return
+  e.preventDefault()
+}
+onMounted(()=>window.addEventListener("keydown",shortcut))
+onUnmounted(()=>{ window.removeEventListener("keydown",shortcut); store.invalidate(); store.openSeq++ })
+
 function onOpen(id: number) {
+  if (store.acting || store.saving) return
   if (id === store.currentId) return
   confirmLeaveDirty(() => run(() => store.open(id)))
 }
@@ -147,7 +168,7 @@ function onApplyFilters() {
 }
 
 function onSetChange() {
-  confirmLeaveDirty(() => run(async () => { await store.runAutomatic(); await store.applyFilters() }))
+  confirmLeaveDirty(() => run(async () => { await store.summary(); await store.applyFilters() }))
 }
 
 function onChangePage(delta: number) {
@@ -276,8 +297,9 @@ function onBackfill(kind: string, label: string) {
 <template>
   <div>
     <div class="mb-4 flex flex-wrap items-center gap-2">
-      <h1 class="text-xl font-semibold">审核工作台</h1>
+      <h1 class="text-xl font-semibold" title="↑↓ 切题 · Ctrl+S 保存 · Ctrl+Enter 批准 · Ctrl+Delete 驳回">审核工作台</h1>
       <span class="text-xs text-foreground-secondary">自动审核{{ store.automatic.enabled ? '已开启' : '已关闭' }} · 累计自动通过 {{ store.automatic.approved_total }} · 匹配／生成异常 {{ store.automatic.pending }} · 等待生成 {{ store.automatic.waiting }}</span>
+      <span v-if="store.pipelineStatus === 'exceptions'" class="text-xs text-foreground-secondary">当前只显示异常题，查看成功题请切换到「全部题目」。</span>
       <button :class="inputClass" :disabled="store.automaticBusy" @click="run(async () => { await store.runAutomatic(!store.automatic.enabled); await store.load() })">{{ store.automatic.enabled ? '关闭自动审核' : '开启自动审核' }}</button>
       <button :class="inputClass" :disabled="store.automaticBusy" @click="run(async () => { await store.runAutomatic(); await store.load() })">重新检查</button>
       <span class="flex-1" />

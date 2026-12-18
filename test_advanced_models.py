@@ -76,3 +76,17 @@ def test_model_list_uses_draft_endpoint_key_and_does_not_save(tmp_path,monkeypat
     result=json.loads(results[0])
     assert result['ok'] and result['models']==['My-Model','Second']
     with DatabaseManager(path) as db:assert db.get_setting('custom_base_url','')==''
+
+
+def test_stale_route_cannot_send_pro():
+    llm = LLMClient("fake", "https://api.deepseek.com/v1", "deepseek-v4-pro")
+    llm.client = Mock()
+    create = llm.client.chat.completions.create
+    create.return_value = SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content="OK"), finish_reason="stop")])
+    for old, expected in [("DeepSeek-V4-Pro-0813", "deepseek-flash"),
+                          ("deepseek/deepseek-v4-pro", "deepseek/deepseek-flash"),
+                          ("gemini-2.5-pro", "gemini-2.5-pro")]:
+        llm._complete("test", model=old)
+        assert create.call_args.kwargs["model"] == expected
+

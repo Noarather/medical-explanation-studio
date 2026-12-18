@@ -25,15 +25,18 @@ def capture(db, set_id, after_pk=0):
         SELECT id,raw_json FROM imported_questions WHERE set_id=? AND id>?""", (set_id, after_pk))
 
 
-def preflight(db, set_id, incremental=True, *, progress=None):
+def preflight(db, set_id, incremental=True, *, progress=None, sink=None, review=None):
     from auto_review import run
-    auto = run(db, set_id)
+    auto = review if review is not None else run(db, set_id)
     schema(db)
-    issues, updates, unchanged = [], [], 0
-    rows = db.approved_questions(set_id)
+    issues, updates, unchanged = [], [] if sink is None else sink, 0
+    count = db.conn.execute("SELECT count(*) FROM imported_questions WHERE set_id=? AND review_status='approved'", (set_id,)).fetchone()[0]
+    rows = db.conn.execute("""SELECT q.*, b.raw_json AS baseline FROM imported_questions q
+        LEFT JOIN question_baselines b ON q.id=b.question_pk
+        WHERE q.set_id=? AND q.review_status='approved' ORDER BY q.id""", (set_id,))
     for index,source in enumerate(rows,1):
-        if progress and (index == 1 or index % 50 == 0 or index == len(rows)):
-            progress('检查增量变化',index,len(rows))
+        if progress and (index == 1 or index % 50 == 0 or index == count):
+            progress('检查增量变化',index,count)
         row = dict(source)
         raw = json.loads(row["raw_json"])
         raw["explanation"] = row["explanation"]
@@ -50,11 +53,11 @@ def preflight(db, set_id, incremental=True, *, progress=None):
         if not incremental:
             updates.append(current)
             continue
-        base_row = db.conn.execute("SELECT raw_json FROM question_baselines WHERE question_pk=?", (row["id"],)).fetchone()
+        base_row = row["baseline"]
         if not base_row:
             issues.append({"id": current["id"], "reasons": ["没有导入时快照，请重新从网页导出并导入后生成；也可使用完整导出"]})
             continue
-        baseline = normalize_question_v2(json.loads(base_row["raw_json"]))
+        baseline = normalize_question_v2(json.loads(base_row))
         changed_core = [key for key in CORE if current.get(key) != baseline.get(key)]
         if changed_core:
             issues.append({"id": current["id"], "reasons": ["核心字段发生变化：" + "、".join(changed_core)]})
@@ -72,27 +75,24 @@ def preflight(db, set_id, incremental=True, *, progress=None):
 
 
 def export(db, set_id, output_dir, *, progress=None):
-    from services import ExportService
-    selected = next((row for row in db.list_question_sets() if row["id"] == set_id), None)
-    if not selected:
-        raise ValueError("题目集不存在")
-    result = preflight(db, set_id, progress=progress)
-    updates = result.pop("questions")
-    target = Path(output_dir)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    name = re.sub(r'[<>:"/\\|?*]+', "_", selected["name"]).strip() or "题目集"
-    files = []
-    if progress: progress('写入增量文件',0,len(updates))
-    for bank in sorted({row["bank"] for row in updates}):
-        questions = [row for row in updates if row["bank"] == bank]
-        path = target / f"{name}-{bank}-{stamp}-增量.json"
-        envelope = make_envelope(questions, name=name, bank=bank, source="med-explain-incremental")
-        # An older server must reject this file, not treat empty unselected fields
-        # as a full replacement. Question objects still use the v2 field contract.
-        envelope.update(schema="medlearning.question-patch", schemaVersion=1)
-        ExportService._atomic_json(path, envelope)
-        db.add_export_record(set_id, "incremental_v2", str(path), len(questions))
-        files.append(str(path))
-    report = target / f"{name}-{stamp}-导出检查.json"
-    ExportService._atomic_json(report, result)
-    return {**result, "files": files, "report": str(report)}
+    import sqlite3
+    from contextlib import closing
+    from stream_export import Rows, stage, safe
+    from auto_review import run
+    review = run(db, set_id)
+    schema(db)
+    with stage(db,set_id,output_dir,progress) as out, closing(sqlite3.connect("")) as spool:
+        selected = db.conn.execute("SELECT name FROM question_sets WHERE id=?", (set_id,)).fetchone()
+        if not selected:
+            raise ValueError("题目集不存在")
+        result = preflight(db,set_id,progress=progress,sink=Rows(spool),review=review)
+        rows = result.pop("questions")
+        name = safe(selected[0])
+        files = []
+        for bank in sorted(rows.groups):
+            env = make_envelope([], name=name, bank=bank, source="med-explain-incremental")
+            env.update(schema="medlearning.question-patch", schemaVersion=1)
+            files.extend(rows.emit(bank,out,f"{name}-{bank}-{out.stamp}-增量",env,False))
+        path, report = out.file(f"{name}-{out.stamp}-导出检查.json")
+        path.write_text(json.dumps(result,ensure_ascii=False),encoding="utf8")
+        return dict(result,files=files,report=report)

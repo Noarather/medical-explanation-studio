@@ -27,6 +27,14 @@ describe("模型设置与连通性测试", () => {
       ? { settings: { ...saved }, credentials: { deepseek: true, claude: false } }
       : { started: true, saved: true }))
   })
+  it("官方 DeepSeek 固定 Flash，隐藏备用模型", async () => {
+    const wrapper = await setup()
+    await wrapper.get('[aria-label="API URL"]').setValue("https://api.deepseek.com/v1")
+    expect(wrapper.text()).toContain("deepseek-flash")
+    expect(wrapper.find('[aria-label="难题备用模型"]').exists()).toBe(false)
+    expect(wrapper.find('[aria-label="模型名称"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
   it("配置方案保存模型和地址但不包含密钥", async () => {
     const wrapper=await setup()
     await wrapper.get('[aria-label="模型 API Key"]').setValue('private-draft-key')

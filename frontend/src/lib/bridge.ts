@@ -19,7 +19,16 @@ export function channelReady(): Promise<Record<string, any>> {
   return channelPromise
 }
 
+const pending = new Map<string, Promise<unknown>>()
 export function invoke<T = unknown>(domain: string, method: string, params: Record<string, unknown> = {}): Promise<T> {
+  if (!["imports.list_sets","dashboard.snapshot","dashboard.api_status","questions.filters"].includes(domain+"."+method))
+    return send<T>(domain,method,params)
+  const key = JSON.stringify([domain,method,params])
+  if (!pending.has(key)) pending.set(key,send<T>(domain,method,params).finally(()=>pending.delete(key)))
+  return pending.get(key) as Promise<T>
+}
+
+function send<T = unknown>(domain: string, method: string, params: Record<string, unknown> = {}): Promise<T> {
   return channelReady().then((objects) => {
     const target = objects[domain]
     if (!target) return Promise.reject({ code: "no_domain", message: `桥接域不存在：${domain}` } as BridgeError)

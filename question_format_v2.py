@@ -461,44 +461,56 @@ def write_xlsx_v2(path: str | Path, envelope: dict[str, Any], *, normalized: boo
                           bank=(envelope.get("meta") or {}).get("bank", ""), source=(envelope.get("meta") or {}).get("source", "unknown"),
                           exported_at=(envelope.get("meta") or {}).get("exportedAt", ""), tag_catalog=envelope.get("tagCatalog", []))
     wb = Workbook(write_only=True); meta_ws = wb.create_sheet('_meta')
-    meta_ws.append(_xlsx_row(["key", "value"]))
-    for key, item in {"schema": value["schema"], "schemaVersion": 2, **value["meta"]}.items(): meta_ws.append(_xlsx_row([key, item]))
-    meta_ws.sheet_state = "hidden"
-    q_ws = wb.create_sheet("题目"); q_ws.append(_xlsx_row(QUESTION_HEADERS))
-    b_ws = wb.create_sheet("解析区块"); b_headers = ["题目ID", "区块序号", "区块ID", "所属部分", "类型", "标题", "提示样式", "行序号", "正文"] + [v for i in range(1, 6) for v in (f"列名{i}", f"单元格{i}")]; b_ws.append(_xlsx_row(b_headers))
-    e_ws = wb.create_sheet("教材证据"); e_headers = ["题目ID", "序号", "教材名称", "版本", "文件名", "课本页码", "PDF页码", "相似度", "提取方式", "关键原句", "重点片段", "支持线索", "AI整理上下文", "教材原文"]; e_ws.append(_xlsx_row(e_headers))
-    m_ws = wb.create_sheet("背诵知识卡"); m_ws.append(_xlsx_row(["题目ID", "序号", "标题", "独立背诵正文", "记忆提示", "对比辨析", "生成器", "生成时间", "格式版本"]))
-    t_ws = wb.create_sheet("标签目录"); t_ws.append(_xlsx_row(["学科", "标签", "别名", "状态", "使用次数", "合并至"]))
-    for question_index,question in enumerate(value["questions"],1):
-        if progress and (question_index == 1 or question_index % 50 == 0 or question_index == len(value['questions'])):
-            progress('写入 XLSX',question_index,len(value['questions']))
-        option_values = [re.sub(r"^[A-E][.、．:]\s*", "", _one_line(item)) for item in (question.get("options") or [])][:5]
-        option_values.extend([""] * (5 - len(option_values)))
-        kp = question["knowledgePoints"] + [""] * 3; tg = question["tags"] + [""] * 3; st = question["suggestedTags"] + [""] * 3
-        answer_cell = question.get("answer")
-        if isinstance(answer_cell, list):
-            answer_cell = json.dumps(answer_cell, ensure_ascii=False)
-        q_ws.append(_xlsx_row([question.get("id"), question.get("bank"), question.get("questionSource"), question.get("type"), question.get("subject"), question.get("system"), question.get("difficulty"), question.get("caseInfo"), question.get("question"), *option_values,
-                     answer_cell, *kp[:3], *tg[:3], *st[:3], question.get("briefExplanation"), question.get("mnemonic"), question.get("year"), question.get("explanation"), question.get("sourceType"), question["explanationMeta"].get("evidenceGrade"), question["explanationMeta"].get("reasoningType"), json.dumps(question.get("studyPoints") or [], ensure_ascii=False), json.dumps(question.get("extensions") or {}, ensure_ascii=False)]))
-        for block_index, block in enumerate(question["explanationBlocks"], 1):
-            base = [question.get("id"), block_index, block.get("blockId"), block.get("section"), block.get("type"), block.get("title", ""), block.get("tone", "")]
-            if block["type"] == "table":
-                for row_index, cells in enumerate(block["rows"], 1):
-                    data = base + [row_index, ""]
-                    for i in range(5): data += [block["columns"][i] if i < len(block["columns"]) else "", cells[i] if i < len(cells) else ""]
-                    b_ws.append(_xlsx_row(data))
-            elif block["type"] == "list":
-                for row_index, item in enumerate(block["items"], 1): b_ws.append(_xlsx_row(base + [row_index, item] + [""] * 10))
-            else: b_ws.append(_xlsx_row(base + [1, block.get("text", "")] + [""] * 10))
-        for index, item in enumerate(question["explanationMeta"]["evidence"], 1):
-            e_ws.append(_xlsx_row([question.get("id"), index, item["textbook"], item["version"], item["fileName"], item["sourcePage"], item["pdfPage"], item["score"], item["extractionMethod"], item.get("excerpt", ""), "、".join(item.get("highlights") or []), "、".join(item.get("supportedClues") or []), item.get("contextSummary", ""), item["quote"]]))
-        for index, item in enumerate(question.get("memoryCards") or [], 1):
-            meta = question.get("memoryCardMeta") or {}
-            m_ws.append(_xlsx_row([question.get("id"), index, item.get("title"), item.get("content"), item.get("memoryCue", ""), item.get("contrast", ""), meta.get("generator", "analysis-tool"), meta.get("generatedAt", ""), meta.get("schemaVersion", 1)]))
-    for item in value["tagCatalog"]: t_ws.append(_xlsx_row([item["subject"], item["label"], "、".join(item["aliases"]), item["status"], item["usageCount"], item["mergedInto"]]))
-    if progress: progress('压缩 XLSX 文件',len(value['questions']),len(value['questions']))
     try:
+        meta_ws.append(_xlsx_row(["key", "value"]))
+        for key, item in {"schema": value["schema"], "schemaVersion": 2, **value["meta"]}.items(): meta_ws.append(_xlsx_row([key, item]))
+        meta_ws.sheet_state = "hidden"
+        q_ws = wb.create_sheet("题目"); q_ws.append(_xlsx_row(QUESTION_HEADERS))
+        b_ws = wb.create_sheet("解析区块"); b_headers = ["题目ID", "区块序号", "区块ID", "所属部分", "类型", "标题", "提示样式", "行序号", "正文"] + [v for i in range(1, 6) for v in (f"列名{i}", f"单元格{i}")]; b_ws.append(_xlsx_row(b_headers))
+        e_ws = wb.create_sheet("教材证据"); e_headers = ["题目ID", "序号", "教材名称", "版本", "文件名", "课本页码", "PDF页码", "相似度", "提取方式", "关键原句", "重点片段", "支持线索", "AI整理上下文", "教材原文"]; e_ws.append(_xlsx_row(e_headers))
+        m_ws = wb.create_sheet("背诵知识卡"); m_ws.append(_xlsx_row(["题目ID", "序号", "标题", "独立背诵正文", "记忆提示", "对比辨析", "生成器", "生成时间", "格式版本"]))
+        t_ws = wb.create_sheet("标签目录"); t_ws.append(_xlsx_row(["学科", "标签", "别名", "状态", "使用次数", "合并至"]))
+        for question_index,question in enumerate(value["questions"],1):
+            if progress and (question_index == 1 or question_index % 50 == 0 or question_index == len(value['questions'])):
+                progress('写入 XLSX',question_index,len(value['questions']))
+            option_values = [re.sub(r"^[A-E][.、．:]\s*", "", _one_line(item)) for item in (question.get("options") or [])][:5]
+            option_values.extend([""] * (5 - len(option_values)))
+            kp = question["knowledgePoints"] + [""] * 3; tg = question["tags"] + [""] * 3; st = question["suggestedTags"] + [""] * 3
+            answer_cell = question.get("answer")
+            if isinstance(answer_cell, list):
+                answer_cell = json.dumps(answer_cell, ensure_ascii=False)
+            q_ws.append(_xlsx_row([question.get("id"), question.get("bank"), question.get("questionSource"), question.get("type"), question.get("subject"), question.get("system"), question.get("difficulty"), question.get("caseInfo"), question.get("question"), *option_values,
+                         answer_cell, *kp[:3], *tg[:3], *st[:3], question.get("briefExplanation"), question.get("mnemonic"), question.get("year"), question.get("explanation"), question.get("sourceType"), question["explanationMeta"].get("evidenceGrade"), question["explanationMeta"].get("reasoningType"), json.dumps(question.get("studyPoints") or [], ensure_ascii=False), json.dumps(question.get("extensions") or {}, ensure_ascii=False)]))
+            for block_index, block in enumerate(question["explanationBlocks"], 1):
+                base = [question.get("id"), block_index, block.get("blockId"), block.get("section"), block.get("type"), block.get("title", ""), block.get("tone", "")]
+                if block["type"] == "table":
+                    for row_index, cells in enumerate(block["rows"], 1):
+                        data = base + [row_index, ""]
+                        for i in range(5): data += [block["columns"][i] if i < len(block["columns"]) else "", cells[i] if i < len(cells) else ""]
+                        b_ws.append(_xlsx_row(data))
+                elif block["type"] == "list":
+                    for row_index, item in enumerate(block["items"], 1): b_ws.append(_xlsx_row(base + [row_index, item] + [""] * 10))
+                else: b_ws.append(_xlsx_row(base + [1, block.get("text", "")] + [""] * 10))
+            for index, item in enumerate(question["explanationMeta"]["evidence"], 1):
+                e_ws.append(_xlsx_row([question.get("id"), index, item["textbook"], item["version"], item["fileName"], item["sourcePage"], item["pdfPage"], item["score"], item["extractionMethod"], item.get("excerpt", ""), "、".join(item.get("highlights") or []), "、".join(item.get("supportedClues") or []), item.get("contextSummary", ""), item["quote"]]))
+            for index, item in enumerate(question.get("memoryCards") or [], 1):
+                meta = question.get("memoryCardMeta") or {}
+                m_ws.append(_xlsx_row([question.get("id"), index, item.get("title"), item.get("content"), item.get("memoryCue", ""), item.get("contrast", ""), meta.get("generator", "analysis-tool"), meta.get("generatedAt", ""), meta.get("schemaVersion", 1)]))
+        for item in value["tagCatalog"]: t_ws.append(_xlsx_row([item["subject"], item["label"], "、".join(item["aliases"]), item["status"], item["usageCount"], item["mergedInto"]]))
+        if progress: progress('压缩 XLSX 文件',len(value['questions']),len(value['questions']))
         wb.save(path)
+    except Exception:
+        # Write-only sheets keep temporary XML files until saved. Clean them on cancellation.
+        for sheet in wb.worksheets:
+            writer = getattr(sheet, "_writer", None)
+            if writer:
+                try:
+                    if not sheet.closed:
+                        sheet.close()
+                    writer.cleanup()
+                except (OSError, ValueError, AttributeError):
+                    pass
+        raise
     finally:
         wb.close()
 

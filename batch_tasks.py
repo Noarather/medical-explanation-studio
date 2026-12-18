@@ -36,7 +36,7 @@ class BatchTasks:
                 task = self._tasks[token]
                 if task["cancellable"] and task["cancel_requested"]:
                     raise BatchCancelled("批量操作已取消，未提交的数据未导入")
-                if stage == "提交入库":
+                if stage in ("提交入库", "发布文件"):
                     task["cancellable"] = False  # Never interrupt an atomic commit.
                 task.update(stage=stage, current=current, total=total)
 
@@ -47,7 +47,7 @@ class BatchTasks:
                     self._tasks[token].update(status="completed", result=result, cancellable=False)
             except BatchCancelled as exc:
                 with self._lock:
-                    self._tasks[token].update(status="cancelled", message=str(exc), cancellable=False)
+                    self._tasks[token].update(status="cancelled", message=("导出已取消" if action in ("full","incremental","issues") else str(exc)), cancellable=False)
             except Exception as exc:
                 with self._lock:
                     self._tasks[token].update(status="failed", message=str(exc), cancellable=False)

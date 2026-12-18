@@ -18,6 +18,41 @@ MODEL_SETTINGS_DEFAULTS = {
 }
 
 
+FLASH = "deepseek-flash"
+
+
+def current_model(name: str) -> str:
+    """Upgrade legacy DeepSeek IDs, retaining relay namespaces and unrelated models."""
+    prefix, sep, model = str(name).strip().rpartition("/")
+    if re.fullmatch(r"deepseek-(?:(?:v4(?:\.1)?-)?pro(?:-\d{4,8})?)", model, re.I):
+        return prefix + sep + FLASH
+    return str(name).strip()
+
+
+def normalize_models(values: dict) -> dict:
+    result = dict(values)
+    for key in ("deepseek_model", "custom_model", "custom_hard_model", "gemini_model",
+                "gemini_hard_model", "claude_model", "claude_hard_model"):
+        if key in result:
+            result[key] = current_model(result[key])
+    if "generation_hard_model" in result:
+        result["generation_hard_model"] = FLASH
+    if "deepseek_model" in result and urlsplit(result.get("deepseek_base_url", "")).hostname == "api.deepseek.com":
+        result["deepseek_model"] = FLASH
+    if result.get("model_presets_json"):
+        try:
+            presets = json.loads(result["model_presets_json"])
+            for preset in presets:
+                fields = preset["settings"]
+                if not isinstance(fields, dict) or "model_presets_json" in fields:
+                    return result
+                preset["settings"] = normalize_models(fields)
+            result["model_presets_json"] = json.dumps(presets, ensure_ascii=False, separators=(",", ":"))
+        except (KeyError, ValueError, TypeError):
+            pass
+    return result
+
+
 def advanced_options(values):
     try:
         temperature=float(values.get('llm_temperature',.3))
@@ -89,10 +124,10 @@ def select_model(settings: dict, store, legacy: dict | None = None, *, provider:
     if protocol != 'openai' and advanced['extra_body'] and values.get('llm_provider')==provider:
         raise ValueError('bad_settings: 扩展请求 JSON 仅适用于 OpenAI 兼容协议')
     hard_model=str(values.get('generation_hard_model' if provider=='deepseek' else f'{provider}_hard_model','')).strip()
-    if provider=='deepseek' and urlsplit(url).hostname=='api.deepseek.com':
-        aliases={'deepseek-v4-flash','deepseek-v4-flash-vision-exp','deepseek-v4.1-flash','deepseek-flash'}
-        if model.casefold() in aliases:model='deepseek-flash'
-        if hard_model.casefold() in aliases:hard_model='deepseek-flash'
+    model = current_model(model)
+    if provider == "deepseek" and urlsplit(url).hostname == "api.deepseek.com":
+        model = FLASH
+    hard_model = model if provider == "deepseek" else current_model(hard_model)
     return {**legacy, "provider": provider, "protocol": protocol, "base_url": url, "model": model, "api_key": key,
             **advanced,"max_tokens": advanced['output_limit'] or legacy.get('max_tokens',2200),
             "hard_model":hard_model}

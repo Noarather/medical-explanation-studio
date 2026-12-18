@@ -221,6 +221,8 @@ class DatabaseManager:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.execute("PRAGMA busy_timeout=5000")
         self._create_schema()
+        import auto_review
+        auto_review.ensure_schema(self)
         from mnemonic_library import ensure_schema
         ensure_schema(self.conn)
 
@@ -341,6 +343,8 @@ class DatabaseManager:
             );
             CREATE INDEX IF NOT EXISTS idx_imported_questions_filter
                 ON imported_questions(set_id, review_status, pipeline_status, subject);
+            CREATE INDEX IF NOT EXISTS idx_dashboard_status ON imported_questions
+                (review_status,pipeline_status,generation_status,retrieval_status,set_id);
             CREATE TABLE IF NOT EXISTS answer_checks (
                 question_pk INTEGER PRIMARY KEY REFERENCES imported_questions(id) ON DELETE CASCADE,
                 job_id TEXT NOT NULL, status TEXT NOT NULL, result_json TEXT NOT NULL,
@@ -389,6 +393,10 @@ class DatabaseManager:
                 updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status, created_at);
+            CREATE TABLE IF NOT EXISTS generation_activity (
+                job_id TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+                pending INTEGER NOT NULL DEFAULT 0, metrics TEXT NOT NULL DEFAULT '{}'
+            );
             CREATE TABLE IF NOT EXISTS job_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -810,7 +818,7 @@ class DatabaseManager:
         )
         self.conn.commit()
 
-    def dashboard_counts(self) -> dict[str, int]:
+    def dashboard_counts(self, extended=False) -> dict[str, int]:
         queries = {
             "libraries": "SELECT COUNT(*) FROM libraries WHERE active=1",
             "files": "SELECT COUNT(*) FROM textbook_files WHERE status='ready'",
@@ -821,7 +829,20 @@ class DatabaseManager:
             "generation_failed": "SELECT COUNT(*) FROM imported_questions WHERE review_status='pending' AND (pipeline_status='error' OR generation_status IN ('provider_error','validation_error'))",
             "failed": "SELECT COUNT(*) FROM jobs WHERE status='failed'",
         }
-        return {key: int(self.conn.execute(sql).fetchone()[0]) for key, sql in queries.items()}
+        if extended:
+            queries.update(generated="SELECT COUNT(*) FROM imported_questions WHERE pipeline_status='generated'",
+                           approved="SELECT COUNT(*) FROM imported_questions WHERE review_status='approved'")
+        # Keep the original predicates, scan question statuses once.
+        fields = []
+        result = {}
+        for key, sql in queries.items():
+            if " FROM imported_questions" in sql:
+                where = sql.partition(" WHERE ")[2] or "1"
+                fields.append(f"COUNT(CASE WHEN {where} THEN 1 END) AS {key}")
+            else:
+                result[key] = int(self.conn.execute(sql).fetchone()[0])
+        result.update(dict(self.conn.execute("SELECT " + ",".join(fields) + " FROM imported_questions").fetchone()))
+        return result
 
     def add_library(
         self, name: str, subject: str, root_path: str, version: str = "", page_offset: int = 0
@@ -1625,7 +1646,15 @@ class DatabaseManager:
         value = dict(row)
         value["raw"] = json.loads(value["raw_json"])
         value["evidence"] = json.loads(value["evidence_json"] or "[]")
+        from book_relocation import resolve_evidence
+        resolve_evidence(self.conn,value["evidence"])
         return value
+
+    def queued_headers(self, set_id, question_ids=None):
+        wanted = set(map(int, question_ids or []))
+        return [dict(row) for row in self.conn.execute("""SELECT id,subject FROM imported_questions
+                WHERE set_id=? AND pipeline_status IN ('queued','error') ORDER BY id""",(set_id,))
+                if not wanted or row["id"] in wanted]
 
     def queued_questions(self, set_id: str, question_ids: Optional[list[int]] = None) -> list[dict]:
         params: list[object] = [set_id]
@@ -2356,6 +2385,9 @@ class DatabaseManager:
 
     def list_question_tags(self, set_id: str, subject: str = "", status: str = "") -> list[dict]:
         self.sync_question_tags(set_id, subject)
+        return self.read_question_tags(set_id,subject,status)
+
+    def read_question_tags(self, set_id, subject="", status=""):
         clauses = ["set_id=?"]; params: list[object] = [set_id]
         if subject: clauses.append("subject=?"); params.append(subject)
         if status: clauses.append("status=?"); params.append(status)
@@ -2754,7 +2786,7 @@ class DatabaseManager:
 
     def mark_question_viewed(self, question_pk: int) -> None:
         self.conn.execute(
-            "UPDATE imported_questions SET viewed_at=COALESCE(viewed_at, CURRENT_TIMESTAMP) WHERE id=?", (question_pk,)
+            "UPDATE imported_questions SET viewed_at=COALESCE(viewed_at, CURRENT_TIMESTAMP) WHERE id=? AND viewed_at IS NULL", (question_pk,)
         )
         self.conn.commit()
 
@@ -3034,6 +3066,9 @@ class DatabaseManager:
         self.conn.commit()
 
     def recover_incomplete_jobs(self) -> None:
+        self.conn.execute("""UPDATE jobs SET control='pause',message='结果待确认：上次中断时仍有在途请求，继续可能重复计费'
+            WHERE status='running' AND job_type='generate' AND control='run' AND
+            id IN (SELECT job_id FROM generation_activity WHERE pending>0)""")
         self.conn.execute(
             "UPDATE jobs SET status=CASE WHEN control='pause' THEN 'paused' ELSE 'queued' END, "
             "message=CASE WHEN control='pause' THEN message ELSE '等待恢复' END WHERE status='running'"

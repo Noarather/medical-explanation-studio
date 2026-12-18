@@ -32,6 +32,8 @@ def offline(rows: list[dict], alpha: float, threshold: float) -> dict:
 
 
 def judge(rows: list[dict], model_name: str) -> dict:
+    if model_name != "deepseek-flash":
+        raise ValueError("评审仅支持 deepseek-flash")
     key = os.getenv("DEEPSEEK_API_KEY", "")
     if not key: return {"status": "skipped", "reason": "DEEPSEEK_API_KEY is not configured"}
     try:
@@ -56,12 +58,13 @@ def judge(rows: list[dict], model_name: str) -> dict:
         if not row.get("answer"): continue
         case = LLMTestCase(input=str(row.get("question") or ""), actual_output=str(row["answer"]), retrieval_context=[str(x) for x in row.get("evidence") or []])
         for metric in metrics: metric.measure(case); scores[metric.__class__.__name__].append(float(metric.score or 0))
-    rates = {"deepseek-v4-flash": (.14, .28), "deepseek-v4-pro": (.435, .87)}; input_rate, output_rate = rates.get(model_name, rates["deepseek-v4-flash"]); estimated_cost = model.prompt_tokens * input_rate / 1_000_000 + model.completion_tokens * output_rate / 1_000_000
+    input_rate, output_rate = .30, 1.20  # peak, uncached USD per million
+    estimated_cost = model.prompt_tokens * input_rate / 1_000_000 + model.completion_tokens * output_rate / 1_000_000
     return {"status": "completed", "model": model_name, "scores": {k: sum(v) / max(1, len(v)) for k, v in scores.items()}, "tokens": {"prompt": model.prompt_tokens, "completion": model.completion_tokens, "total": model.tokens}, "estimatedCostUsd": round(estimated_cost, 6), "pricingUsdPerMillion": {"inputCacheMiss": input_rate, "output": output_rate}, "elapsedSeconds": round(time.monotonic() - started, 3)}
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(); parser.add_argument("dataset", type=Path); parser.add_argument("--alpha", type=float, default=.5); parser.add_argument("--threshold", type=float, default=.5); parser.add_argument("--baseline-threshold", type=float, default=.5); parser.add_argument("--baseline-faithfulness", type=float); parser.add_argument("--llm-judge", action="store_true"); parser.add_argument("--judge-model", default="deepseek-v4-flash"); parser.add_argument("--output", type=Path, default=ROOT / "work" / "evals" / "report.json"); parser.add_argument("--verify-pdfs", action="store_true", help="Read local source_path PDFs and check physical page bounds"); args = parser.parse_args()
+    parser = argparse.ArgumentParser(); parser.add_argument("dataset", type=Path); parser.add_argument("--alpha", type=float, default=.5); parser.add_argument("--threshold", type=float, default=.5); parser.add_argument("--baseline-threshold", type=float, default=.5); parser.add_argument("--baseline-faithfulness", type=float); parser.add_argument("--llm-judge", action="store_true"); parser.add_argument("--judge-model", default="deepseek-flash", choices=["deepseek-flash"]); parser.add_argument("--output", type=Path, default=ROOT / "work" / "evals" / "report.json"); parser.add_argument("--verify-pdfs", action="store_true", help="Read local source_path PDFs and check physical page bounds"); args = parser.parse_args()
     rows = [json.loads(line) for line in args.dataset.read_text(encoding="utf-8").splitlines() if line.strip()]
     current = offline(rows, args.alpha, args.threshold)
     baseline = offline(rows, 1.0, (args.baseline_threshold + 1.0) / 2.0)

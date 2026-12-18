@@ -64,16 +64,42 @@ class ReviewBridge(BridgeBase):
                 row["review_reason"] = reasons.get(row["id"], "")
         return {"rows": rows, "total": total}
 
-    def api_open(self, question_pk: int) -> dict:
-        from parent_passages import attach_context
+    def api_summary(self, set_id: str = "") -> dict:
+        from auto_review import summary
         with DatabaseManager(self._database_path) as database:
-            row = attach_context(database.conn, database.get_imported_question(int(question_pk)))
-            if not row:
-                raise ValueError("not_found: 题目不存在")
+            return summary(database, set_id)
+
+    def api_mark_viewed(self, question_pk: int) -> dict:
+        with DatabaseManager(self._database_path) as database:
             database.mark_question_viewed(int(question_pk))
-            check = database.conn.execute("SELECT result_json FROM answer_checks WHERE question_pk=?",
-                                         (int(question_pk),)).fetchone()
-            row["answerCheck"] = json.loads(check[0]) if check else None
+            return {"ok": True}
+
+    def api_prefetch(self, question_pks: list[int]) -> dict:
+        with DatabaseManager(self._database_path) as database:
+            rows = []
+            for pk in dict.fromkeys(question_pks[:3]):
+                try:
+                    rows.append(self._detail(database, int(pk)))
+                except ValueError:
+                    continue
+            return {"rows": rows}
+
+    def api_open(self, question_pk: int, readonly: bool = False) -> dict:
+        with DatabaseManager(self._database_path) as database:
+            row = self._detail(database, question_pk)
+            if not readonly:
+                database.mark_question_viewed(int(question_pk))
+            return row
+
+    @staticmethod
+    def _detail(database, question_pk):
+        from parent_passages import attach_context
+        row = attach_context(database.conn, database.get_imported_question(int(question_pk)))
+        if not row:
+            raise ValueError("not_found: 题目不存在")
+        check = database.conn.execute("SELECT result_json FROM answer_checks WHERE question_pk=?",
+                                     (int(question_pk),)).fetchone()
+        row["answerCheck"] = json.loads(check[0]) if check else None
         return row
 
     def api_save(self, question_pk: int, explanation_blocks: list[dict],

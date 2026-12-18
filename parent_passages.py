@@ -70,10 +70,19 @@ def child_window(text, terms, metadata=None):
             right = boundaries[j]
     if right-left < 90 or right-left >= len(text)*.9:
         return text
+    # Preserve all lexical anchors and qualifications, not just the strongest hit.
+    # The beginning often carries the governing definition or category.
+    left = 0
+    if not hits.issubset(_terms(text[left:right])):
+        return text
+    if right < len(text) and re.match(r"\s*(?:但|除外|例外|注意|禁忌|仅|尚需|不宜|不能)", text[right:]):
+        right = boundaries[j+1]
     return text[left:right]
 
 
 def rank_documents(query, candidates):
+    if re.search(r"患者|主诉|病史|入院|查体|下列.{0,6}(?:不|错误)|除外|多选",query):
+        return [str(c.get("text") or "") for c in candidates]
     terms = _terms(query)
     protected = {id(c) for c in sorted(candidates, key=lambda c: c.get("embedding_score",c.get("score",0)), reverse=True)[:4]}
     return [str(c.get("text") or "") if id(c) in protected else

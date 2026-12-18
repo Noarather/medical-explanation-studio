@@ -35,14 +35,19 @@ core 核心解析：1～2句，不列错项清单。basis 选项辨析：用“�
 briefExplanation 一句话，tags 优先复用正式标签。直给题和B型配伍通常100～200字，能更短就更短；复杂题保留关键条件。"""
 
 
-def textbook_prompt(question, evidence, visual, tags_json, *, is_case=False, grade="A", compact=False, wire=False):
+ECONOMY_WIRE = """只输出 JSON。独立判断，标答有误要说明理由。verdict：选项字母（多选全填）、对/错、存疑?、填空-。
+core 1～2句；basis 按字母纠错，同类合并，不重讲正确项；contrast 填易混点和关键区别。briefExplanation 一句，tags 优先复用。简单题尽量短，复杂题保留条件。"""
+
+
+def textbook_prompt(question, evidence, visual, tags_json, *, is_case=False, grade="A", compact=False, wire=False, economy=False):
     mode = "证据只支持一般原则时，正文直接说明它怎样适用于本题；仅在会影响作答时写一句具体限制。不写“B级”“推理边界”或“教材没逐字说过”的自我说明，不把推断写成引文。" if grade != "A" else ""
     case = "本题为病例题：用最短的线索→判断链说明答案。" if is_case else ""
     repair = "精简重生成：删重复，不删决定性区别、关键错项及会改变答案的限制。" if compact else ""
+    rules = ECONOMY_WIRE if economy and wire else WIRE_RULES if wire else OUTPUT_RULES
     return f"""请以教材主考点为锚，生成帮助理解、辨析与记忆的医学解析。
 {TEACHING_RULES}
 {TYPE_RULES}
-{WIRE_RULES if wire else OUTPUT_RULES}
+{rules}
 {KNOWLEDGE_POINTS}
 {SHORT_QUOTES}
 {mode}
@@ -80,3 +85,16 @@ def stamp_pedagogy(package):
         "style": "understand-and-remember",
         "supplementPolicy": "stable-medical-knowledge-not-textbook-quotes",
     }
+
+def lean_prompt(question, evidence, visual, tags, grade):
+    """Experimental wire format; keep answer checks and verbatim citations."""
+    return f"""写给医学生。先给答案和原因，保留否定、程度、适用条件、数字及单位，不把可行说成首选。错项指出正确对象和范围，不用原文未提及排除。可用可靠常识讲机制，不冒充引文。不复述题干，不编症状或出处。
+普通题逐项辨析，多选不漏项；B型只解当前配伍和最易混项；病例只用关键线索；填空不编选项。
+{WIRE_RULES}
+knowledgePoints：1～2条，每条一句≤60字，供下题迁移，不重复解析或口诀。
+{SHORT_QUOTES}
+{"一般原则需说明如何用到本题，不写证据等级。" if grade!="A" else ""}
+候选标签：{tags}
+<教材证据>{evidence}</教材证据>
+{visual}
+<题目数据>{question}</题目数据>"""

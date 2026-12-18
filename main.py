@@ -55,14 +55,18 @@ def resolved_config(path: str, database_override: str | None = None) -> dict:
             config[section][key] = database.get_setting(setting, config[section][key])
         from ocr_client import effective_ocr_model
         config["dashscope"]["ocr_model"] = effective_ocr_model(config["dashscope"]["ocr_model"])
-        if config['deepseek']['model'] in {'deepseek-v4-flash', 'deepseek-v4-flash-vision-exp', 'deepseek-v4.1-flash'}:
-            config['deepseek']['model'] = 'deepseek-flash'
+        from model_config import normalize_models
+        config["deepseek"]["model"] = normalize_models({
+            "deepseek_base_url": config["deepseek"]["base_url"],
+            "deepseek_model": config["deepseek"]["model"],
+        })["deepseek_model"]
         config["retrieval"]["similarity_threshold"] = float(database.get_setting("similarity_threshold", config["retrieval"]["similarity_threshold"]))
         rerank = config["retrieval"].setdefault("rerank", {})
         enabled = str(database.get_setting("rerank_enabled", rerank.get("enabled", True))).strip().lower()
         rerank["enabled"] = enabled in {"1", "true", "yes", "on"}
         rerank["dynamic"] = str(database.get_setting("rerank_dynamic", "false")).lower() == "true"
-        for key, default in (("request_cache", "true"), ("dense_books", "false"), ("resolve_conflicts", "false"), ("parent_child", "false")):
+        config["retrieval"]["rewrite_first"] = str(database.get_setting("rewrite_first", "false")).lower() == "true"
+        for key, default in (("request_cache", "true"), ("dense_books", "false"), ("second_search", "true"), ("resolve_conflicts", "false"), ("parent_child", "false")):
             config["retrieval"][key] = str(database.get_setting(key, default)).lower() == "true"
         rerank["model"] = str(database.get_setting("rerank_model", rerank.get("model", "qwen3-rerank")))
         rerank["candidate_count"] = min(100, max(1, int(database.get_setting(
@@ -76,6 +80,8 @@ def resolved_config(path: str, database_override: str | None = None) -> dict:
             rerank[key] = float(stored) if stored else rerank.get(key)
         config["memory_guard"]["batch_process_size"] = int(database.get_setting("batch_process_size", config["memory_guard"]["batch_process_size"]))
         generation = config.setdefault("generation", {})
+        for key in ("token_budget","cost_budget","input_price","output_price","rank_price"):
+            generation[key] = float(database.get_setting("generation_"+key, "0") or 0)
         generation["concurrency"] = min(16, max(1, int(database.get_setting(
             "generation_concurrency", generation.get("concurrency", 8)
         ))))
@@ -85,6 +91,10 @@ def resolved_config(path: str, database_override: str | None = None) -> dict:
         generation["adaptive_concurrency"] = adaptive in {"1", "true", "yes", "on"}
         for setting, key, default in (
             ("generation_smart_routing", "smart_routing", True),
+            ("generation_lean_prompt", "lean_prompt", False),
+            ("generation_economy_prompt", "economy_prompt", False),
+            ("generation_shared_prefix", "shared_prefix", False),
+            ("generation_unique_evidence", "unique_evidence", False),
             ("generation_compact_output", "compact_output", True),
             ("generation_verify_conflicts", "verify_conflicts", True),
             ("generation_economy_routing", "economy_routing", False),
@@ -94,7 +104,7 @@ def resolved_config(path: str, database_override: str | None = None) -> dict:
             value = str(database.get_setting(setting, generation.get(key, default))).strip().lower()
             generation[key] = value in {"1", "true", "yes", "on"}
         generation["hard_model"] = database.get_setting(
-            "generation_hard_model", generation.get("hard_model", "deepseek-v4-pro")
+            "generation_hard_model", generation.get("hard_model", "deepseek-flash")
         )
         generation["pro_concurrency"] = min(8, max(1, int(database.get_setting(
             "generation_pro_concurrency", generation.get("pro_concurrency", 2)
@@ -108,8 +118,9 @@ def resolved_config(path: str, database_override: str | None = None) -> dict:
         model_settings["generation_hard_model"] = generation["hard_model"]
         config["llm"] = select_model(model_settings, store, config["deepseek"])
         generation['hard_model']=config['llm']['hard_model'] or config['llm']['model']
-        if config["llm"]["provider"] != "deepseek":
-            generation["hard_model"] = config["llm"]["hard_model"] or config["llm"]["model"]
+        if config["llm"]["provider"] == "deepseek":
+            generation.update(hard_use_pro=False, force_flash=True, flash_model=config["llm"]["model"])
+        else:
             generation["hard_use_pro"] = generation["hard_use_pro"] and bool(config["llm"]["hard_model"])
     return config
 
@@ -130,6 +141,9 @@ def llm_client(config: dict):
         provider=section.get("provider", "deepseek"), protocol=section.get("protocol", "openai"),
         **{key:section[key] for key in ('proxy_url','extra_body','thinking_mode','json_mode','output_limit') if key in section},
     )
+    client.lean_prompt = config.get("generation", {}).get("lean_prompt",False)
+    for flag in ("economy_prompt", "shared_prefix", "unique_evidence"):
+        setattr(client, flag, config.get("generation", {}).get(flag, False))
     client.compact_output = config.get("generation", {}).get("compact_output", True)
     client.verify_conflicts = config.get("generation", {}).get("verify_conflicts", True)
     from evidence_vision import EvidenceVision
