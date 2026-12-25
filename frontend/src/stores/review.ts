@@ -176,6 +176,15 @@ export const useReviewStore = defineStore("review", {
     markDirty() {
       this.dirty = true
     },
+    useLocalCue(id: string, selected?: {id:string;cue:string;meaning:string}) {
+      const item = selected ?? this.detail?.localCues?.find((v: {id:string}) => v.id === id)
+      if (!item?.cue || !item.meaning || this.saving || this.fields.mnemonic.trim()
+          || this.blocks.some(b => b.title === "记忆口诀")) return
+      this.fields.mnemonic = item.cue
+      this.blocks.push({ blockId: "cue-" + this.currentId, section: "clinicalNotes",
+        type: "table", title: "记忆口诀", columns: ["口诀", "释义"], rows: [[item.cue, item.meaning]] })
+      this.markDirty()
+    },
     async save() {
       if (this.currentId === null) return
       this.saving = true

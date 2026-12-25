@@ -8,6 +8,7 @@ import BlockEditor from "../components/review/BlockEditor.vue"
 import EvidencePanel from "../components/review/EvidencePanel.vue"
 import LibraryPickerModal from "../components/review/LibraryPickerModal.vue"
 import QuickReviewModal from "../components/review/QuickReviewModal.vue"
+import CueLookup from "../components/review/CueLookup.vue"
 
 const store = useReviewStore()
 const jobs = useJobsStore()
@@ -484,6 +485,21 @@ function onBackfill(kind: string, label: string) {
             </label>
           </div>
 
+          <section v-if="store.subject === store.detail?.subject && store.detail?.localCues?.length && !store.fields.mnemonic.trim() && !store.blocks.some(b => b.title === '记忆口诀')"
+                   class="my-3 rounded-md border border-border p-3 text-sm">
+            <strong>本地口诀建议</strong> · 请核对适用条件，填入后需保存修改
+            <div v-for="cue in store.detail.localCues" :key="cue.id" class="mt-2">
+              <div class="flex items-center justify-between gap-3">
+                <b>{{ cue.cue }}</b>
+                <button class="shrink-0 rounded-md border border-border px-2 py-1 hover:bg-muted"
+                        :disabled="store.saving" @click="store.useLocalCue(cue.id)">填入口诀和释义</button>
+              </div>
+              <p>{{ cue.meaning }}</p>
+              <small>题干与教材共同线索：{{ cue.clues.join('、') }}</small>
+            </div>
+          </section>
+          <CueLookup v-if="store.currentId && store.subject === store.detail?.subject && !store.fields.mnemonic.trim() && !store.blocks.some(b => b.title === '记忆口诀')"
+                     :key="store.currentId" :pk="store.currentId" />
           <BlockEditor v-model:blocks="store.blocks" @dirty="store.markDirty()" />
 
           <div class="sticky bottom-0 mt-4 flex flex-wrap items-center gap-2 border-t border-border bg-background pt-3">

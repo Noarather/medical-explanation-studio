@@ -44,6 +44,26 @@ class LibraryBridge(BridgeBase):
         self._database_path = database_path
         self._tasks = BatchTasks()
         self._ocr_tasks = BatchTasks()
+        self._audits = BatchTasks()
+
+    def api_audit_start(self) -> dict:
+        def inspect(progress):
+            import sqlite3
+            from contextlib import closing
+            from book_index import audit
+            with closing(sqlite3.connect(Path(self._database_path).resolve().as_uri()+"?mode=ro",uri=True)) as conn:
+                conn.execute("BEGIN")
+                books = conn.execute("""SELECT l.id,f.id FROM libraries l JOIN textbook_files f
+                    ON f.library_id=l.id AND f.absolute_path=l.root_path WHERE l.active=1""").fetchall()
+                result = {}
+                for n,(library,file_id) in enumerate(books,1):
+                    result[str(library)] = audit(conn,file_id)
+                    progress("检查本地索引",n,len(books))
+                return result
+        return self._audits.start("audit",inspect)
+
+    def api_audit_status(self, token: str) -> dict:
+        return self._audits.status(token)
 
     def api_ocr_review_start(self, library_id: int, pdf_page: int, model: str, consent: bool = False) -> dict:
         if consent is not True:

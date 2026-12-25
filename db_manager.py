@@ -1093,6 +1093,12 @@ class DatabaseManager:
             stage.close()
             self.conn.execute("ATTACH DATABASE ? AS index_stage", (str(stage.path),))
             attached = True
+            prepared = None
+            if profile.get("dimension") and profile.get("algorithm"):
+                from book_index import prepare, rebuild
+                chunks = self.conn.execute("""SELECT chunk_index AS id, page_number, chunk_index,
+                    chunk_text,metadata_json FROM index_stage.chunks ORDER BY page_number,chunk_index""")
+                prepared = list(prepare(chunks,profile,source["absolute_path"],summary["page_count"]))
             with self.conn:
                 row = self.conn.execute(
                     "SELECT id FROM textbook_files WHERE id=?", (int(file_id),)
@@ -1136,6 +1142,8 @@ class DatabaseManager:
                 )
                 if cursor.rowcount != 1:
                     raise ValueError("待发布的教材文件记录不存在")
+                if prepared is not None:
+                    rebuild(self.conn,file_id,profile,source["absolute_path"],summary["page_count"],prepared=prepared)
             return summary
         except BaseException as exc:
             primary_error = exc

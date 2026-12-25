@@ -17,7 +17,7 @@ from openai import APIConnectionError, APIStatusError, APITimeoutError, OpenAI
 from model_config import current_model, normalized_url, safe_error
 from model_gateway import complete_native, GatewayError
 from teaching_prompts import SYSTEM_PROMPT, general_prompt, stamp_pedagogy, textbook_prompt
-from mnemonic_library import apply_selections, selection_prompt
+from mnemonic_library import apply_selections, filter_candidates, selection_prompt
 from question_format_v2 import (
     blocks_to_markdown, normalize_blocks, normalize_evidence,
     normalize_knowledge_points, normalize_memory_cards, normalize_study_points, normalize_tags,
@@ -738,7 +738,7 @@ class LLMClient:
 
     def generate_explanation_package(
         self, question_text: str, matched_chunks: list[dict], official_tags: list[str] | None = None,
-        *, route=None,
+        *, route=None, subject="",
     ) -> dict:
         matched_chunks = select_best_evidence(question_text, matched_chunks)
         visual = getattr(self, 'visual_enricher', lambda items: [])(matched_chunks)
@@ -766,7 +766,10 @@ class LLMClient:
             display, evidence, visual_context, tags_json,
             is_case=is_case, grade=evidence_grade, wire=wire, economy=getattr(self, "economy_prompt", False),
         )
-        candidates = getattr(self, 'mnemonic_provider', lambda _question: [])(question_text)
+        answers, _stem = _answer_focus(question_text)
+        quotes = [item.get('text', '') for item in matched_chunks]
+        candidates = self._mnemonics(question_text, subject, quotes)
+        candidates = filter_candidates(question_text, candidates, answers, quotes)
         schema = (BookLessonWithCue if candidates else BookLesson) if wire else ExplanationPackageResponse
         mnemonic_context = selection_prompt(candidates) if candidates or not wire else ""
         if getattr(self,"lean_prompt",False) and wire:
@@ -839,8 +842,6 @@ class LLMClient:
         if visual:
             package.setdefault('extensions', {})['visualEvidence'] = visual
         stamp_pedagogy(package)
-        answers, _stem = _answer_focus(question_text)
-        quotes = [item.get('text', '') for item in matched_chunks]
         apply_selections(package, decoded.get('mnemonicSelections'), candidates,
                          [*answers, *quotes], textbook_texts=quotes)
         return package
@@ -870,11 +871,20 @@ class LLMClient:
             raise ValueError("校对输出不完整")
         return self._json_object(text, AnswerPrediction), meta
 
-    def generate_fallback_package(self, question_text: str, *, route=None) -> dict:
+    def _mnemonics(self, question, subject, quotes):
+        catalog = getattr(self, 'mnemonic_catalog', None)
+        if catalog is not None:
+            return catalog.candidates(question, subject=subject, quotes=quotes)
+        from mnemonic_library import scoped
+        return scoped(getattr(self, 'mnemonic_provider', lambda _question: [])(question), subject)
+
+    def generate_fallback_package(self, question_text: str, *, route=None, subject="") -> dict:
         wire = getattr(self, "compact_output", True)
         display = question_text.replace("正确答案：", "参考答案：")
         prompt = general_prompt(display, wire=wire)
-        candidates = getattr(self, 'mnemonic_provider', lambda _question: [])(question_text)
+        candidates = self._mnemonics(question_text, subject, [])
+        answers, _stem = _answer_focus(question_text)
+        candidates = filter_candidates(question_text, candidates, answers, [])
         schema = (ShortLessonWithCue if candidates else ShortLesson) if wire else ExplanationPackageResponse
         mnemonic_context = selection_prompt(candidates) if candidates or not wire else ""
         prompt += mnemonic_context
@@ -919,7 +929,6 @@ class LLMClient:
         })
         package["explanation"] = blocks_to_markdown(package["explanationBlocks"])
         stamp_pedagogy(package)
-        answers, _stem = _answer_focus(question_text)
         apply_selections(package, decoded.get('mnemonicSelections'), candidates, answers)
         return package
 

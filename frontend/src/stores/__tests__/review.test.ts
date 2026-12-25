@@ -20,6 +20,20 @@ const DETAIL = {
 }
 
 describe("review store", () => {
+  it("本地建议只改草稿，不覆盖人工口诀，不重复写入", () => {
+    const store = useReviewStore()
+    store.currentId = 7
+    store.detail = {...DETAIL, localCues:[{id:'m',cue:'甲乙',meaning:'甲与乙'}]}
+    store.fields.mnemonic = '手工'
+    store.useLocalCue('m')
+    expect(store.fields.mnemonic).toBe('手工')
+    store.fields.mnemonic = ''
+    store.useLocalCue('m')
+    store.useLocalCue('m')
+    expect(store.blocks.map(b=>b.rows)).toEqual([[['甲乙','甲与乙']]])
+    expect(store.dirty).toBe(true)
+    expect(invokeMock).not.toHaveBeenCalled()
+  })
   beforeEach(() => {
     setActivePinia(createPinia())
     invokeMock.mockReset()

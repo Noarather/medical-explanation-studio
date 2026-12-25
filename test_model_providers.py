@@ -36,7 +36,7 @@ def test_normalize_endpoints(protocol, url, expected):
     assert normalized_url(url, protocol) == expected
 
 
-@pytest.mark.parametrize("url", ["api.test", "file:///a", "https://key:secret@a.test", "https://a.test?key=secret", "https://a.test:bad"])
+@pytest.mark.parametrize("url", ["api.test", "file:///a", "https://fixture@a.test", "https://a.test?key=secret", "https://a.test:bad"])
 def test_invalid_urls_are_rejected(url):
     with pytest.raises(ValueError): normalized_url(url)
 

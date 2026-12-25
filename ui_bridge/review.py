@@ -13,6 +13,11 @@ MAX_PDF_BASE64_BYTES = 60 * 1024 * 1024
 
 
 class ReviewBridge(BridgeBase):
+    def api_find_cues(self, query: str, question_pk: int):
+        from mnemonic_library import search_cues
+        with DatabaseManager(self._database_path) as db:
+            return search_cues(db.conn, query, question_pk)
+
     def api_check_answers(self, set_id: str, question_ids=None, single=False, token="", consent=False):
         from answer_check import preview
         with DatabaseManager(self._database_path) as db:
@@ -100,6 +105,10 @@ class ReviewBridge(BridgeBase):
         check = database.conn.execute("SELECT result_json FROM answer_checks WHERE question_pk=?",
                                      (int(question_pk),)).fetchone()
         row["answerCheck"] = json.loads(check[0]) if check else None
+        from mnemonic_library import review_suggestions
+        suggestions = review_suggestions(database.conn, row)
+        if suggestions:
+            row["localCues"] = suggestions
         return row
 
     def api_save(self, question_pk: int, explanation_blocks: list[dict],

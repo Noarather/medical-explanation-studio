@@ -34,7 +34,7 @@ onMounted(load)
 <template>
   <section class="space-y-4 text-sm" aria-label="私人口诀库">
     <div class="rounded-md border border-border p-3 leading-relaxed">
-      <p>导入你自己的 Markdown 或 Word（DOCX）口诀整理。软件本地找候选，再由解析模型确认确实适用于当前考点；不合适就不加入。</p>
+      <p>导入 Markdown 或 Word（DOCX）口诀后，只在题目所属学科内匹配考点和适用场景。学科不明时不推荐。生成时由解析模型确认是否采用。</p>
       <p class="mt-2 text-foreground-secondary">题目解析显示“口诀＋基础拆字理解”，说明每个字、谐音或缩写对应什么；不显示来源页码，也不重复大段解析。后台保留适用性确认记录。口诀不是已匹配教材证据，不改变 A/B/C 等级或审核状态。</p>
     </div>
     <p v-if="catalog">共 {{catalog.total}} 条 · 候选可用 {{catalog.eligible}} 条 · 暂缓核对 {{catalog.needsReview}} 条</p>

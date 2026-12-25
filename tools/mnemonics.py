@@ -8,7 +8,7 @@ import sqlite3
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from mnemonic_library import import_catalog, parse_catalog, rank_candidates
+from mnemonic_library import import_catalog, parse_catalog, semantic_candidates, scoped
 
 
 def run():
@@ -50,12 +50,13 @@ def run():
             samples = []
             sample_counts = Counter()
             totals = Counter()
-            for row in database.execute('''SELECT q.id,q.set_id,q.prompt_text,q.pipeline_status,s.name
+            for row in database.execute('''SELECT q.id,q.set_id,q.prompt_text,q.pipeline_status,s.name,q.subject,q.evidence_json
                 FROM imported_questions q JOIN question_sets s ON q.set_id=s.id ORDER BY q.id'''):
                 scope = scopes.setdefault(row['set_id'], {'name': row['name'], 'questions': 0, 'withCandidates': 0, 'generatedWithCandidates': 0})
                 scope['questions'] += 1
                 totals['questions'] += 1
-                candidates = rank_candidates(row['prompt_text'], entries)
+                quotes = [v.get('text','') for v in json.loads(row['evidence_json'] or '[]')]
+                candidates = semantic_candidates(row['prompt_text'], scoped(entries,row['subject']), quotes)
                 if candidates:
                     scope['withCandidates'] += 1
                     totals['withCandidates'] += 1

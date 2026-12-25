@@ -30,7 +30,7 @@ from memory_guard import MemoryGuard
 from pdf_parser import PDFParser
 from generation_executor import (
     usage_meter, BudgetReached, AdaptiveConcurrencyController, ExplanationResult, FatalGenerationError,
-    generate_general_with_retry, generate_with_retry, route_generation, rerank_budget,
+    generate_general_with_retry, generate_with_retry, route_generation, rerank_budget, mnemonic_scope,
 )
 from llm_client import evidence_page_key, select_best_evidence
 from question_format_v2 import make_envelope, normalize_question_v2, normalize_tags, write_xlsx_v2
@@ -364,6 +364,12 @@ class TextbookService:
             self.database.mark_file_error(file_id, "源文件已变化，等待完整新版索引")
         source = {"absolute_path": absolute, "relative_path": path.name, "file_size": stat.st_size,
                   "modified_ns": stat.st_mtime_ns, "sha256": digest}
+        from book_index import PageReuse, embed_batch
+        from ocr_client import RelayOCRClient
+        reuse = self.config["retrieval"].get("request_cache",False)
+        self.parser.page_reuse = (PageReuse(self.database.conn,library_id,digest,self.config)
+                                  if reuse and isinstance(self.ocr_client,RelayOCRClient) else None)
+        vector_hits = page_hits = 0
         resume_key = json.dumps(["stream-index-1", str(self.database.path.resolve()), file_id,
                                  absolute, digest, fingerprint, bool(force_ocr)], ensure_ascii=False)
 
@@ -396,6 +402,9 @@ class TextbookService:
                                 item["search_text"] = " ".join(tokenize_for_fts(item["chunk_text"]))
                             stage.save_parsed_batch(pages, chunks)
                             for page in pages:
+                                if page.get("ocr_trace",{}).get("cacheHit"):
+                                    page_hits += 1
+                                    continue
                                 if page.get("ocr_trace") or page["extraction_method"] == "failed":
                                     save_page(self.database, library_id, digest, page)
                             pending = [r[0] for r in stage.conn.execute("SELECT page_number FROM pages WHERE extraction_method='failed'")]
@@ -418,7 +427,11 @@ class TextbookService:
                         control.checkpoint()
                         control.progress(completed, chunk_count, f"向量化 {path.name} · {completed}/{chunk_count} 块（已保存断点）")
                     self.memory.check(f"教材向量化 {path.name}")
-                    vectors = self.embedding_client.get_embeddings([item["chunk_text"] for item in batch])
+                    if reuse:
+                        vectors, hits = embed_batch(self.database.conn,profile,batch,self.embedding_client)
+                        vector_hits += hits
+                    else:
+                        vectors = self.embedding_client.get_embeddings([item["chunk_text"] for item in batch])
                     stage.save_vectors(batch, vectors, int(profile.get("dimension") or 0))
                     del batch, vectors
                 fallback_pages, error_pages = stage.conn.execute(
@@ -452,6 +465,8 @@ class TextbookService:
         page_count = summary["page_count"]
         completion = "索引完成（有解析降级／异常）" if fallback_pages or error_pages else "索引完成"
         message = f"{completion}：{path.name}，{page_count} 页，{chunk_count} 个文本块"
+        if vector_hits or page_hits:
+            message += f"；本次复用 {vector_hits} 个向量、{page_hits} 页 OCR"
         if fallback_pages or error_pages:
             message += f"；备用解析 {fallback_pages} 页，异常记录 {error_pages} 页，请在教材库查看详情"
         if control:
@@ -1640,7 +1655,7 @@ class GenerationService:
         question = self.database.get_imported_question(question_pk)
         if not question or question["pipeline_status"] not in {"unmatched", "no_library"}:
             raise ValueError("只有未匹配题目可以授权通识生成")
-        package = self.llm_client.generate_fallback_package(question["prompt_text"]) if hasattr(self.llm_client,"generate_fallback_package") else None
+        package = self.llm_client.generate_fallback_package(question["prompt_text"], **mnemonic_scope(self.llm_client, question)) if hasattr(self.llm_client,"generate_fallback_package") else None
         generated = package["explanation"] if package else self.llm_client.generate_fallback_explanation(question["prompt_text"])
         explanation = generated if generated.startswith(GENERAL_DISCLAIMER) else f"{GENERAL_DISCLAIMER}\n\n{generated}"
         if package:
@@ -2039,7 +2054,7 @@ class V2UpgradeService:
                 official=[item["label"] for item in self.database.list_question_tags(set_id,row["subject"],"active")]
                 compatible=bool(self.database.compatible_library_files(row["subject"],fingerprint))
                 if compatible and row["evidence"] and float(row["match_score"] or 0)>=threshold:
-                    package=self.llm_client.generate_explanation_package(row["prompt_text"],row["evidence"],official);stats["textbook"]+=1
+                    package=self.llm_client.generate_explanation_package(row["prompt_text"],row["evidence"],official, **mnemonic_scope(self.llm_client, row));stats["textbook"]+=1
                 elif str(row["explanation"] or "").strip():
                     package=self.llm_client.restructure_explanation_package(row["explanation"],official);stats["restructured"]+=1
                 else:stats["skipped"]+=1;continue

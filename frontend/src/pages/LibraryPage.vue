@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { inject, onMounted, ref, watch } from "vue"
+import { inject, onMounted, onUnmounted, ref, watch } from "vue"
 import { PhBookOpen, PhPlus, PhTrash } from "@phosphor-icons/vue"
 import { invoke, type BridgeError } from "../lib/bridge"
 import { useJobsStore } from "../stores/jobs"
@@ -30,6 +30,30 @@ const calibrating = ref<LibraryRow | null>(null)
 function openBatch(row: LibraryRow | null = null) { calibrating.value = row; batchOpen.value = true }
 const health = ref<{ ok: boolean; message: string } | null>(null)
 const checkingHealth = ref(false)
+type Audit = Record<string, { chunks:number; pages:number; invalid:number; short:number; cutRisk:number; duplicates:number; parents?:number; chapterPages?:number }>
+const reports = ref<Audit>({})
+const auditing = ref(false)
+let disposed = false
+onUnmounted(() => { disposed = true })
+watch(() => store.libraries, () => { reports.value = {} })
+async function checkIndexes() {
+  auditing.value = true
+  const current = store.libraries
+  try {
+    const {token} = await invoke<{token:string}>("library","audit_start")
+    while (!disposed) {
+      const task = await invoke<{status:string;result:Audit;message:string}>("library","audit_status",{token})
+      if (task.status === "completed") {
+        if (current === store.libraries) reports.value = task.result
+        else toast("教材状态已更新，请重新体检")
+        break
+      }
+      if (task.status !== "running") throw new Error(task.message)
+      await new Promise(resolve => setTimeout(resolve,350))
+    }
+  } catch (e:any) { toast(e?.message ?? String(e), "destructive") }
+  finally { auditing.value = false }
+}
 async function checkHealth() {
   checkingHealth.value = true
   try { health.value = await invoke("settings", "parser_health") }
@@ -132,8 +156,9 @@ function onRemove(row: LibraryRow) {
   <div>
     <p class="mb-3 rounded-md border border-border p-3 text-sm text-foreground-secondary">云端解析模式：扫描页、扫描书信息识别和页码校准会将页面图片发送至 DashScope／DeepSeek，产生 API 费用；导入后自动在后台校准全书页码；不再使用本地 AI 模型。已有兼容索引保留。</p>
     <p v-if="health" class="mb-3 rounded-md border border-border p-3 text-sm" :class="health.ok ? 'text-success' : 'text-destructive'">{{ health.message }}</p>
-    <div class="mb-6 flex items-center gap-3">
+    <div class="mb-6 flex flex-wrap items-center gap-3">
       <h1 class="text-xl font-semibold">教材库</h1>
+      <button class="rounded-md border border-border px-3 py-1.5 text-sm" :disabled="auditing || store.loading" @click="checkIndexes">{{ auditing ? '检查中…' : '本地索引体检' }}</button>
       <span class="flex-1" />
       <button class="rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50" :disabled="store.loading" @click="run(() => store.load())">刷新状态</button>
       <button class="rounded-md border border-border px-3 py-1.5 text-sm" :disabled="checkingHealth" @click="checkHealth">{{ checkingHealth ? '检查中…' : '检查解析环境' }}</button>
@@ -187,6 +212,14 @@ function onRemove(row: LibraryRow) {
           <span class="text-foreground-secondary"> · {{ calibration(row) }}</span>
         </div>
         <p v-if="row.pending_build?.status === 'incomplete'" class="mt-2 text-sm text-warning">{{ row.pending_build.message }}；点击索引按钮只补齐未完成页，旧完整索引仍保留。</p>
+        <div v-if="reports[row.id]" class="mt-2 rounded-md bg-muted p-2 text-sm">
+          <template v-for="stat in [reports[row.id]!]" :key="row.id">
+            <p>正文 {{ stat.pages }} 页 · {{ stat.chunks }} 块 · 向量缺失或长度异常 {{ stat.invalid }} 块</p>
+            <p v-if="stat.parents">同页父块 {{ stat.parents }} 个 · 有标题线索 {{ stat.chapterPages }} 页</p>
+            <p>短于 80 字 {{ stat.short }} 块 · 完全重复 {{ stat.duplicates }} 块</p>
+            <p>500 字边界疑似断句 {{ stat.cutRisk }} 块，仅作提示，不代表原文缺失。</p>
+          </template>
+        </div>
         <div v-if="row.file_error" class="mt-1 rounded-md bg-destructive/5 p-2 text-xs text-destructive">
           <p>{{ row.file_error_summary || row.file_error }}</p>
           <details class="mt-1"><summary class="cursor-pointer">查看上次索引的技术详情</summary><p class="break-words">{{ row.file_error }}</p></details>

@@ -235,6 +235,11 @@ def _is_pro_route(route: GenerationRoute | None) -> bool:
     return bool(route and route.model != route.fallback_model and route.complexity_score >= 3)
 
 
+def mnemonic_scope(client, question):
+    # Per-call scope, never mutate the client shared by multiple workers.
+    return {'subject': question.get('subject', '')} if hasattr(client, 'mnemonic_catalog') else {}
+
+
 def generate_with_retry(
     llm_client, question: dict, retrieval: dict,
     controller: AdaptiveConcurrencyController, max_retries: int = 3,
@@ -257,7 +262,7 @@ def generate_with_retry(
                 try:
                     package = llm_client.generate_explanation_package(
                         question["prompt_text"], retrieval["matched_chunks"],
-                        question.get("official_tags", []), route=route,
+                        question.get("official_tags", []), route=route, **mnemonic_scope(llm_client, question),
                     )
                 except TypeError as exc:
                     # Keep third-party and test clients written for the pre-1.5 signature usable.
@@ -343,7 +348,7 @@ def generate_general_with_retry(
         controller.acquire()
         try:
             if hasattr(llm_client, "generate_fallback_package"):
-                package = llm_client.generate_fallback_package(question["prompt_text"])
+                package = llm_client.generate_fallback_package(question["prompt_text"], **mnemonic_scope(llm_client, question))
                 check_generated(llm_client, question, package)
                 explanation = package["explanation"]
             else:

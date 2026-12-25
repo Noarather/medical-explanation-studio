@@ -5,7 +5,7 @@ import pytest
 from db_manager import DatabaseManager
 from mnemonic_library import (
     MnemonicCatalog, apply_selections, catalog_info, import_markdown, parse_markdown,
-    rank_candidates, selection_prompt,
+    rank_candidates, selection_prompt, filter_candidates, recover_quote,
 )
 from question_format_v2 import normalize_question_v2
 from test_teaching_prompts import EVIDENCE, ScriptedLLM, payload
@@ -80,12 +80,15 @@ def test_invalid_import_does_not_replace_valid_catalog(library):
 def test_ranking_is_local_and_does_not_use_homophones_or_fragments(library):
     db, _path, _result = library
     engine = MnemonicCatalog(db.path)
-    rows = engine.candidates('结构甲具有功能乙，如何理解结构与功能的对应关系？')
+    text = '结构甲具有功能乙，如何理解结构与功能的对应关系？'
+    rows = engine.candidates(text, subject='生理')
+    assert not engine.candidates(text, subject='药理学')
+    assert not engine.candidates(text)
     assert rows and rows[0]['cue'] == '甲→乙Ⅱ'
-    assert not engine.candidates('残片')
-    assert not engine.candidates('完全无关的牙齿颌骨问题')
+    assert not engine.candidates('残片', subject='生理学')
+    assert not engine.candidates('完全无关的牙齿颌骨问题', subject='生理学')
     db.set_setting('mnemonic_library_enabled', 'false')
-    assert not engine.candidates('结构甲具有功能乙')
+    assert not engine.candidates(text, subject='生理学')
 
 
 def test_missing_catalog_is_safe(tmp_path):
@@ -100,6 +103,105 @@ def test_missing_catalog_is_safe(tmp_path):
 ])
 def test_generic_terms_units_and_wrong_options_do_not_retrieve_a_cue(question, meaning):
     assert rank_candidates(question, [{**candidate(), 'meaning': meaning}]) == []
+
+
+def test_reverse_and_unstructured_cues():
+    from mnemonic_library import related
+    q = '特殊场景中？\nA.甲乙\nB.其他\n正确答案：A'
+    row = dict(candidate(), meaning='特殊场景：甲乙对应')
+    assert related(q,[row],['特殊场景中有甲乙'])
+    assert not related(q,[row],['特殊场景', '甲乙'])
+    assert not related(q.replace('：A','：B'),[row],['特殊场景中有甲乙'])
+    q = q.replace('甲乙','特殊操作方式')
+    assert related(q,[dict(row,meaning='特殊操作方式ABC。')],['特殊操作方式'])
+    other = dict(row,meaning='其他条件：特殊操作方式')
+    assert not related(q,[other],['特殊操作方式'])
+    assert related(q,[other],['特殊操作方式'],explore=True)
+
+
+def test_manual_lookup_intersects_words_and_honors_setting(library):
+    from mnemonic_library import search_cues
+    db, _, _ = library
+    set_id = db.create_question_set('合成','demo.json','json',[{
+        'id':'1','type':'A1','subject':'生理','question':'题干','options':['A.甲','B.乙'],'answer':'A'}])
+    pk = db.list_imported_questions(set_id)[0]['id']
+    assert len(search_cues(db.conn, '生理 功能乙', pk)) == 1
+    assert not search_cues(db.conn, '丁想戊', pk)
+    assert not search_cues(db.conn, '功能乙')
+    assert not search_cues(db.conn, '残片', pk)
+    db.set_setting('mnemonic_library_enabled', 'false')
+    assert not search_cues(db.conn, '功能乙', pk)
+
+
+def test_review_lookup_is_readonly_and_respects_disabled_catalog(library):
+    from mnemonic_library import review_suggestions
+    db, _, _ = library
+    db.conn.execute("UPDATE mnemonic_entries SET meaning='结构甲：场景甲出现' WHERE status='eligible'")
+    row = dict(subject='生理学',pipeline_status='generated',raw={},prompt_text='场景甲出现？\nA.结构甲\n正确答案：A',
+               evidence=[{'text':'场景甲涉及结构甲'}])
+    before = db.conn.total_changes
+    assert review_suggestions(db.conn, row)[0]['clues'] == ['场景甲']
+    assert not review_suggestions(db.conn, dict(row,subject='眼科学'))
+    assert not review_suggestions(db.conn, dict(row,raw={'mnemonic':'人工'}))
+    assert before == db.conn.total_changes
+    db.set_setting('mnemonic_library_enabled','false')
+    assert not review_suggestions(db.conn, row)
+
+
+def test_topic_index_requires_independent_clue_and_same_excerpt():
+    from mnemonic_library import topic_matches
+    q = '场景甲出现时？\nA.结构甲\nB.结构乙\n正确答案：A'
+    row = dict(candidate(), meaning='结构甲：场景甲出现')
+    quotes = ['场景甲涉及结构甲']
+    assert topic_matches(q,[row],quotes)
+    assert not topic_matches(q,[row],['场景甲','结构甲'])
+    assert not topic_matches(q.replace('：A','：B'),[row],quotes)
+    assert not topic_matches(q.replace('场景甲','其他'),[row],quotes)
+    assert not topic_matches('下列错误的是'+q,[row],quotes)
+    assert not topic_matches(q,[dict(row,meaning='结构甲：场景乙')],quotes)
+    other = dict(candidate(),id='other')
+    assert filter_candidates(q,[other,row],['结构甲'],quotes) == [row,other]
+
+
+def test_sensitive_recovery_still_needs_book():
+    entry = dict(candidate(), meaning='结构甲剂量为12mg')
+    model = selection(basisQuote='结构甲剂量为12mg')
+    source = '结构甲剂量为12 mg'
+    for books in ([], [source]):
+        result = apply_selections(package(), [model], [entry], [source], textbook_texts=books)
+        assert bool(result['extensions']['sourceMnemonics']['accepted']) == bool(books)
+
+
+def test_restore_source_format():
+    source = '结构甲\n具有功能乙，范围4～7。'
+    result = apply_selections(package(), [selection(basisQuote='结构甲具有功能乙,范围4 - 7')],
+                              [candidate()], [source])
+    record = result['extensions']['sourceMnemonics']['accepted'][0]
+    assert record['formatRecovered']
+    assert record['basisQuote'] == source[:-1]
+
+
+@pytest.mark.parametrize('quote,source', [
+    ('5毫米以上','15毫米以上'), ('5毫米以上','0.5毫米以上'),
+    ('数量为12个','数量为1 2个'), ('阈值≥5毫米','阈值≤5毫米'),
+    ('范围4-7个','范围4-7.5个'), ('甲为10mg','甲为10Mg'),
+    ('结构甲具有乙','结构甲\t具有乙'), ('结构甲阳性','结构甲阴性'),
+    ('面积为5cm2','面积为5cm²')])
+def test_quote_format_not_semantics(quote, source):
+    assert not recover_quote(quote, [source])
+
+
+def test_no_ambiguous_or_cross_source_repair():
+    assert not recover_quote('结构甲具有乙', ['结构甲', '具有乙'])
+    assert not recover_quote('结构甲具有乙', ['结构甲 具有乙', '结构甲具 有乙'])
+
+
+def test_filter_topic_and_duplicate_without_reordering():
+    q = '结构甲具有何种功能？\nA.运输相关成分\nB.另一个系统\n正确答案：A'
+    a = dict(candidate(), meaning='另一个系统：无关内容')
+    b = dict(candidate(), meaning='另一种说法：运输相关成分')
+    assert filter_candidates(q, [a,b,b], ['运输相关成分'], []) == [b]
+    assert filter_candidates(q, [a,b,b], [], ['另一个系统']) == [a,b]
 
 
 def test_prompt_requires_semantic_confirmation_not_keyword_copying():
@@ -162,7 +264,7 @@ def test_actual_generation_confirms_in_same_completion_and_preserves_evidence():
     response['mnemonicSelections'] = [selection()]
     client = ScriptedLLM([json.dumps(response, ensure_ascii=False)])
     client.mnemonic_provider = lambda _q: [candidate()]
-    result = client.generate_explanation_package('结构甲的功能？\nA.功能乙\nB.功能丁\n正确答案：A', EVIDENCE)
+    result = client.generate_explanation_package('结构甲的功能？\nA.功能乙\nB.功能丁\n正确答案：A', EVIDENCE, subject='生理')
     assert len(client.prompts) == 1
     assert result['mnemonic'] == '甲乙成对'
     assert result['explanationMeta']['evidence'][0]['quote'] == EVIDENCE[0]['text']
@@ -174,7 +276,7 @@ def test_compact_regeneration_keeps_the_same_candidates():
     response['mnemonicSelections'] = [selection()]
     client = ScriptedLLM(['invalid json', json.dumps(response, ensure_ascii=False)])
     client.mnemonic_provider = lambda _q: [candidate()]
-    result = client.generate_explanation_package('合成题', EVIDENCE)
+    result = client.generate_explanation_package('合成题', EVIDENCE, subject='生理')
     assert len(client.prompts) == 2 and result['mnemonic'] == '甲乙成对'
     assert all('synthetic-m1' in prompt for prompt in client.prompts)
 
@@ -184,10 +286,24 @@ def test_general_mode_is_still_unmatched_when_a_cue_is_accepted():
     response['mnemonicSelections'] = [selection()]
     client = ScriptedLLM([json.dumps(response, ensure_ascii=False)])
     client.mnemonic_provider = lambda _q: [candidate()]
-    result = client.generate_fallback_package('合成题\nA.结构甲具有功能乙\nB.其他情况\n正确答案：A')
+    result = client.generate_fallback_package('合成题\nA.结构甲具有功能乙\nB.其他情况\n正确答案：A',subject='生理')
     assert result['mnemonic'] == '甲乙成对'
     assert result['explanationMeta']['mode'] == 'general_knowledge'
     assert result['explanationMeta']['evidence'] == []
+
+
+def test_scoped_index_alias_exclusion_and_evidence():
+    from mnemonic_library import semantic_hits, scoped, subject_key
+    row = dict(candidate(), meaning='结构甲（ABCD）：特定场景发生，不适用于例外类别。')
+    q = '特定场景\nA.ABCD\nB.其他\n正确答案：A'
+    evidence = ['特定场景涉及ABCD']
+    assert semantic_hits(q,[row],evidence)
+    assert not semantic_hits(q,[row],['特定场景','ABCD'])
+    assert not semantic_hits('例外类别'+q,[row],evidence)
+    assert not semantic_hits(q.replace('：A','：B'),[row],evidence)
+    assert not scoped([row], '病理生理学')
+    assert subject_key('外科学01') == subject_key('外基') == '外科学'
+    assert not subject_key('外语')
 
 
 def test_manual_cue_is_not_overwritten_and_auto_cue_is_cleared_on_no_match(tmp_path):

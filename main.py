@@ -149,7 +149,7 @@ def llm_client(config: dict):
     from evidence_vision import EvidenceVision
     client.visual_enricher = EvidenceVision(config['database']['path'], config).enrich
     from mnemonic_library import MnemonicCatalog
-    client.mnemonic_provider = MnemonicCatalog(config['database']['path']).candidates
+    client.mnemonic_catalog = MnemonicCatalog(config['database']['path'])
     return client
 
 

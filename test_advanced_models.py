@@ -11,7 +11,7 @@ from ui_bridge.settings import SettingsBridge
 @pytest.mark.parametrize('values',[
     {'llm_temperature':'nan'}, {'llm_timeout_seconds':'2'}, {'llm_output_limit':'-1'},
     {'llm_extra_body':'[]'}, {'llm_extra_body':'{"model":"override"}'},
-    {'llm_proxy_url':'http://key:secret@example.test'}, {'llm_json_mode':'oops'},
+    {'llm_proxy_url':'http://fixture@example.test'}, {'llm_json_mode':'oops'},
 ])
 def test_advanced_settings_reject_invalid_or_unsafe_values(values):
     with pytest.raises(ValueError):advanced_options(values)

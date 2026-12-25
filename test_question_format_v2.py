@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import tempfile
 import unittest
@@ -104,8 +105,14 @@ E. 药物对机体的毒性
         web_schema = ROOT.parent / "schema"
         if not web_schema.exists():
             web_schema = ROOT.parent / "web-question-bank" / "schema"
+        if os.environ.get("MEDLEARNING_WEB_SCHEMA"):
+            web_schema = Path(os.environ["MEDLEARNING_WEB_SCHEMA"])
+        elif not web_schema.is_dir():
+            self.skipTest("Optional companion repository absent; set MEDLEARNING_WEB_SCHEMA for byte comparison")
         for relative in (Path("medlearning-question-set-v2.schema.json"), Path("examples/v2-sample.json")):
-            self.assertEqual((ROOT / "schema" / relative).read_bytes(), (web_schema / relative).read_bytes())
+            # Public Git checkouts enforce LF on JSON. Compare all bytes except CRLF transport.
+            self.assertEqual((ROOT / "schema" / relative).read_bytes().replace(b"\r\n", b"\n"),
+                             (web_schema / relative).read_bytes().replace(b"\r\n", b"\n"))
 
     def test_json_normalization_keeps_unique_knowledge_and_moves_extensions(self):
         value = normalize_question_v2({

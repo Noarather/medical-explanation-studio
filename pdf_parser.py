@@ -74,8 +74,11 @@ class PDFParser:
                 raise RuntimeError(f"PDF 第 {number} 页需要云端 OCR，请配置 DashScope 密钥后重试")
             path = self._render_page(page)
             try:
-                value = normalize_text(ocr_client.recognize_image(path))
-                trace = dict(getattr(ocr_client, "last_trace", {}))
+                if getattr(self, "page_reuse", None):
+                    value, trace = self.page_reuse.recognize(ocr_client,path,number,force_ocr)
+                else:
+                    value = normalize_text(ocr_client.recognize_image(path))
+                    trace = dict(getattr(ocr_client, "last_trace", {}))
                 if not value:
                     raise RuntimeError("云端 OCR 返回空内容")
                 if value == "[空白页]":
